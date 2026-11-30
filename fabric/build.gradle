@@ -14,13 +14,14 @@ configurations {
 }
 
 repositories {
-	// Minecraft 官方库镜像缺少 lwjgl 3.3.3 的 linux-arm64 native，强制该组件从 Maven Central 解析。
+	// 从 Maven Central 解析 LWJGL native，避免官方库镜像缺少 linux-arm64 分类。
 	exclusiveContent {
 		forRepository {
 			mavenCentral()
 		}
 		filter {
-			includeGroup 'org.lwjgl'
+			// 26.3 的 FreeType 使用 Mojang 定制版本，由官方库仓库提供。
+			includeModuleByRegex 'org[.]lwjgl', '(?!lwjgl-freetype$).*'
 		}
 	}
 	maven {
@@ -53,16 +54,16 @@ dependencies {
 	runtimeOnly("maven.modrinth:mOgUt4GM:${project.modmenu_version}")
 
 	// Dedicated servers omit LWJGL. Bundle its Java API and core JNI; the system GPU driver still provides the OpenCL ICD.
-	compileOnly("org.lwjgl:lwjgl-opencl:3.3.3") { transitive = false }
-	include("org.lwjgl:lwjgl-opencl:3.3.3") { transitive = false }
-	include("org.lwjgl:lwjgl:3.3.3") { transitive = false }
-	runtimeOnly("org.lwjgl:lwjgl-opencl:3.3.3") { transitive = false }
-	shadowLwjglNatives("org.lwjgl:lwjgl:3.3.3:natives-windows") { transitive = false }
-	shadowLwjglNatives("org.lwjgl:lwjgl:3.3.3:natives-windows-arm64") { transitive = false }
-	shadowLwjglNatives("org.lwjgl:lwjgl:3.3.3:natives-linux") { transitive = false }
-	shadowLwjglNatives("org.lwjgl:lwjgl:3.3.3:natives-linux-arm64") { transitive = false }
-	shadowLwjglNatives("org.lwjgl:lwjgl:3.3.3:natives-macos") { transitive = false }
-	shadowLwjglNatives("org.lwjgl:lwjgl:3.3.3:natives-macos-arm64") { transitive = false }
+	compileOnly("org.lwjgl:lwjgl-opencl:${rootProject.lwjgl_version}") { transitive = false }
+	include("org.lwjgl:lwjgl-opencl:${rootProject.lwjgl_version}") { transitive = false }
+	include("org.lwjgl:lwjgl:${rootProject.lwjgl_version}") { transitive = false }
+	runtimeOnly("org.lwjgl:lwjgl-opencl:${rootProject.lwjgl_version}") { transitive = false }
+	shadowLwjglNatives("org.lwjgl:lwjgl:${rootProject.lwjgl_version}:natives-windows") { transitive = false }
+	shadowLwjglNatives("org.lwjgl:lwjgl:${rootProject.lwjgl_version}:natives-windows-arm64") { transitive = false }
+	shadowLwjglNatives("org.lwjgl:lwjgl:${rootProject.lwjgl_version}:natives-linux") { transitive = false }
+	shadowLwjglNatives("org.lwjgl:lwjgl:${rootProject.lwjgl_version}:natives-linux-arm64") { transitive = false }
+	shadowLwjglNatives("org.lwjgl:lwjgl:${rootProject.lwjgl_version}:natives-macos") { transitive = false }
+	shadowLwjglNatives("org.lwjgl:lwjgl:${rootProject.lwjgl_version}:natives-macos-arm64") { transitive = false }
 }
 
 processResources {

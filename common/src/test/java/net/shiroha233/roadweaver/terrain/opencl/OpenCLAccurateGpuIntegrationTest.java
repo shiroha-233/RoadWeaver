@@ -1,305 +1,341 @@
-/* 文件职责：在真实 FP64 GPU 上逐列验证原版与 OpenCL 精采高度图一致性。 */
 package net.shiroha233.roadweaver.terrain.opencl;
 
-import net.minecraft.SharedConstants;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.HolderLookup;
+import net.minecraft.core.Direction;
+import net.minecraft.core.Holder;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
-import net.minecraft.resources.ResourceKey;
-import net.minecraft.server.Bootstrap;
-import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.LevelHeightAccessor;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.biome.FixedBiomeSource;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
-import net.minecraft.world.level.levelgen.DensityFunction;
 import net.minecraft.world.level.levelgen.RandomState;
-import net.shiroha233.roadweaver.terrain.accurate.AccurateHeightChunk;
-import net.shiroha233.roadweaver.terrain.accurate.AccurateHeightGrid;
 import net.shiroha233.roadweaver.terrain.accurate.AccurateHeightGridRequest;
 import net.shiroha233.roadweaver.terrain.accurate.AccurateHeightSample;
+import net.shiroha233.roadweaver.terrain.accurate.AccurateSamplingProgress;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
 
-import java.lang.reflect.Method;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.ArrayList;
-import java.util.concurrent.atomic.AtomicLong;
-
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
+/** Opt-in real device checks against the 26.3 generator, including aquifers. */
 @EnabledIfEnvironmentVariable(named = "ROADWEAVER_TEST_OPENCL_ACCURATE", matches = "true")
 class OpenCLAccurateGpuIntegrationTest {
-    private static HolderLookup.Provider registries;
+  @TempDir static Path cacheDirectory;
+  private static String previousCacheDirectory;
 
-    @BeforeAll
-    static void bootstrapMinecraft() {
-        SharedConstants.tryDetectVersion();
-        Bootstrap.bootStrap();
-        registries = VanillaRegistries.createLookup();
+  @BeforeAll
+  static void bootstrap() {
+    previousCacheDirectory = System.getProperty("roadweaver.opencl.cacheDirectory");
+    System.setProperty("roadweaver.opencl.cacheDirectory", cacheDirectory.toString());
+    WorldgenTestSupport.bootstrap();
+  }
+
+  @AfterAll
+  static void close() {
+    try {
+      OpenCLRuntime.closeAll();
+    } finally {
+      if (previousCacheDirectory == null) {
+        System.clearProperty("roadweaver.opencl.cacheDirectory");
+      } else {
+        System.setProperty("roadweaver.opencl.cacheDirectory", previousCacheDirectory);
+      }
     }
+  }
 
-    @AfterAll
-    static void closeRuntime() {
-        OpenCLRuntime.closeAll();
+  @Test
+  void reloadsDeviceBinaryAndRecompilesRejectedBinary(@TempDir Path directory) throws Exception {
+    String previous = System.getProperty("roadweaver.opencl.cacheDirectory");
+    System.setProperty("roadweaver.opencl.cacheDirectory", directory.toString());
+    String source =
+        "//"
+            + "cache integration test ".repeat(64)
+            + "\n__kernel void sample(__global const int *p,__global int *out) {"
+            + "int i=get_global_id(0);out[i]=p[i]*3+7;}";
+    var request =
+        new OpenCLBridge.OpenRequest(
+            OpenCLDevicePreference.GPU, true, true, source, List.of("sample"));
+    try {
+      for (int pass = 0; pass < 3; pass++) {
+        try (var session = OpenCLBridge.open(request)) {
+          assertNotNull(session);
+          try (var input = session.upload(new int[] {-7, 0, 5});
+              var output = session.allocate(OpenCLBridge.BufferAccess.WRITE_ONLY, 12)) {
+            session.execute("sample", List.of(input, output), 3);
+            org.junit.jupiter.api.Assertions.assertArrayEquals(
+                new int[] {-14, 7, 22}, session.readInts(output, 3));
+          }
+        }
+        List<Path> files;
+        try (var stream = Files.list(directory)) {
+          files = stream.toList();
+        }
+        assertEquals(1, files.size());
+        assertNotNull(OpenCLProgramBinaryCache.read(files.getFirst()));
+        if (pass == 1) {
+          // Valid cache checksum, but deliberately invalid device binary: the driver must reject
+          // it.
+          OpenCLProgramBinaryCache.write(files.getFirst(), new byte[] {1, 2, 3, 4});
+        }
+      }
+    } finally {
+      if (previous == null) {
+        System.clearProperty("roadweaver.opencl.cacheDirectory");
+      } else {
+        System.setProperty("roadweaver.opencl.cacheDirectory", previous);
+      }
     }
+  }
 
-    @Test
-    void overworldChunkMatchesCpuNoiseChunkExactly() throws Exception {
-        verifyChunks(overworldSettings(), List.of(
-                ChunkPos.asLong(-3, 5),
-                ChunkPos.asLong(0, 0),
-                ChunkPos.asLong(12, -9),
-                ChunkPos.asLong(-20, -20)));
-    }
-
-    @Test
-    @SuppressWarnings("deprecation")
-    void overworldDensityAndInterpolationMatchWithoutAquifers() throws Exception {
-        NoiseGeneratorSettings source = overworldSettings();
-        NoiseGeneratorSettings withoutAquifers = new NoiseGeneratorSettings(
-                source.noiseSettings(),
-                source.defaultBlock(),
-                source.defaultFluid(),
-                source.noiseRouter(),
-                source.surfaceRule(),
-                source.spawnTarget(),
-                source.seaLevel(),
-                source.disableMobGeneration(),
-                false,
-                source.oreVeinsEnabled(),
-                source.useLegacyRandomSource());
-        verifyChunks(withoutAquifers, List.of(ChunkPos.asLong(-3, 5)));
-    }
-
-    @Test
-    void adjacentOverworldSparseRegionMatchesCpuWithSharedAquiferPoints() throws Exception {
-        NoiseGeneratorSettings settings = overworldSettings();
-        RandomState randomState = RandomState.create(
-                settings,
-                registries.lookupOrThrow(Registries.NOISE),
-                0x5EED_1234_ABCDL);
-        LevelHeightAccessor heightAccessor = LevelHeightAccessor.create(
-                settings.noiseSettings().minY(),
-                settings.noiseSettings().height());
-        OpenCLAccurateProgram.CompileResult compiled = OpenCLAccurateProgram.compile(
-                heightAccessor, settings, randomState);
-        assertTrue(compiled.supported(), compiled.unsupportedReason());
-        OpenCLRuntime runtime = OpenCLRuntime.tryCreateAccurateGpu();
-        assertNotNull(runtime, "an FP64 OpenCL GPU is required for this opt-in integration test");
-
-        AccurateHeightGridRequest request = new AccurateHeightGridRequest(0, 0, 48, 48, 8);
-
-        try (OpenCLAccurateProgram program = compiled.program()) {
-            AtomicLong completedColumns = new AtomicLong();
-            AccurateHeightGrid gpu = program.sampleGrid(
-                    runtime, request, batch -> completedColumns.set(batch.completedColumns()));
-            List<Long> representativeChunks = List.of(
-                    ChunkPos.asLong(0, 0),
-                    ChunkPos.asLong(12, 12),
-                    ChunkPos.asLong(23, 23));
-            Map<Long, AccurateHeightChunk> cpu = sampleCpuChunks(
-                    heightAccessor, settings, randomState, representativeChunks);
-            assertEquals(request.sampleCount(), completedColumns.get());
-            for (int index = 0; index < request.sampleCount(); index++) {
-                int blockX = request.blockX(index);
-                int blockZ = request.blockZ(index);
-                AccurateHeightChunk expected = cpu.get(ChunkPos.asLong(blockX >> 4, blockZ >> 4));
-                if (expected == null) {
-                    continue;
+  @Test
+  void invalidationReleasesEveryDensitySessionWithoutTakingSamplerMonitor() throws Exception {
+    var runtime = OpenCLRuntime.tryCreateAccurateGpu();
+    assertNotNull(runtime);
+    String source =
+        "__kernel void "
+            + DensityGraphCompiler.kernelName(0)
+            + "(__global const int *p,__global int *out) {"
+            + "int i=get_global_id(0);out[i]=as_int((float)p[i*3]);}";
+    CountDownLatch monitorHeld = new CountDownLatch(1);
+    CountDownLatch releaseMonitor = new CountDownLatch(1);
+    var executor = Executors.newFixedThreadPool(2);
+    try (var first = new OpenCLDensitySampler(source);
+        var second = new OpenCLDensitySampler(source)) {
+      assertEquals(
+          7.0f, first.sample(runtime, new int[] {7, 0, 0}, OpenCLSubmissionPriority.ACCURATE)[0]);
+      second.sample(runtime, new int[] {9, 0, 0}, OpenCLSubmissionPriority.COARSE);
+      Map<?, ?> firstSessions = (Map<?, ?>) DensityGraphReflection.read(first, "sessions");
+      Map<?, ?> secondSessions = (Map<?, ?>) DensityGraphReflection.read(second, "sessions");
+      var firstSession = (OpenCLBridge.Session) firstSessions.get(runtime);
+      var secondSession = (OpenCLBridge.Session) secondSessions.get(runtime);
+      var holder =
+          executor.submit(
+              () -> {
+                synchronized (first) {
+                  monitorHeld.countDown();
+                  try {
+                    assertTrue(releaseMonitor.await(15, TimeUnit.SECONDS));
+                  } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                  }
                 }
-                assertEquals(expected.worldSurfaceWg(blockX, blockZ), gpu.worldSurface()[index]);
-                assertEquals(expected.oceanFloorWg(blockX, blockZ), gpu.oceanFloor()[index]);
-                assertEquals(expected.motionBlockingNoLeaves(blockX, blockZ), gpu.motionBlocking()[index]);
-            }
+              });
+      try {
+        assertTrue(monitorHeld.await(5, TimeUnit.SECONDS));
+        executor
+            .submit(() -> runtime.invalidate(new IllegalStateException("test device failure")))
+            .get(5, TimeUnit.SECONDS);
+        assertFalse(runtime.isUsable());
+        assertTrue(firstSessions.isEmpty());
+        assertTrue(secondSessions.isEmpty());
+        assertThrows(
+            IllegalStateException.class,
+            () -> firstSession.allocate(OpenCLBridge.BufferAccess.WRITE_ONLY, 4));
+        assertThrows(
+            IllegalStateException.class,
+            () -> secondSession.allocate(OpenCLBridge.BufferAccess.WRITE_ONLY, 4));
+      } finally {
+        releaseMonitor.countDown();
+      }
+      holder.get(5, TimeUnit.SECONDS);
+      var replacement = OpenCLRuntime.tryCreateAccurateGpu();
+      assertNotNull(replacement);
+      assertEquals(
+          11.0f,
+          first.sample(replacement, new int[] {11, 0, 0}, OpenCLSubmissionPriority.ACCURATE)[0]);
+      first.close();
+      assertTrue(
+          ((java.util.Set<?>) DensityGraphReflection.read(replacement, "densitySamplers"))
+              .isEmpty());
+    } finally {
+      releaseMonitor.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void coarseAndAllThreeAccurateHeightmapsMatchVanilla() throws Exception {
+    var registries = VanillaRegistries.createWorldLookup();
+    var runtime = OpenCLRuntime.tryCreateAccurateGpu();
+    assertNotNull(runtime, "FP64 GPU required");
+    for (var preset :
+        List.of(
+            NoiseGeneratorSettings.OVERWORLD,
+            NoiseGeneratorSettings.NETHER,
+            NoiseGeneratorSettings.END)) {
+      var settings = registries.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(preset).value();
+      var level =
+          LevelHeightAccessor.create(
+              settings.noiseSettings().minY(), settings.noiseSettings().height());
+      var generator =
+          new NoiseBasedChunkGenerator(
+              new FixedBiomeSource(
+                  registries.lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.PLAINS)),
+              Holder.direct(settings));
+      for (long seed : new long[] {0, 12345}) {
+        var state = RandomState.create(registries.lookupOrThrow(Registries.NOISE), seed, settings);
+        var fn = settings.noiseRouter().chunkSurfaceLevel();
+        try (var coarse = new OpenCLDensitySampler(new DensityGraphCompiler(state).compile(fn))) {
+          int[] xyz = {0, 0, 0, -4, 0, -4, 1024, 0, -2048, -30000000, 0, 30000000};
+          float[] values = coarse.sample(runtime, xyz, OpenCLSubmissionPriority.COARSE);
+          for (int i = 0; i < values.length; i++) {
+            assertEquals(
+                state.sampleBlockValueUncached(fn, xyz[i * 3], 0, xyz[i * 3 + 2]),
+                values[i],
+                "coarse seed=" + seed);
+          }
         }
-    }
-
-    @Test
-    void netherChunksMatchCpuNoiseChunkExactly() throws Exception {
-        NoiseGeneratorSettings settings = registries.lookupOrThrow(Registries.NOISE_SETTINGS)
-                .getOrThrow(NoiseGeneratorSettings.NETHER)
-                .value();
-        verifyChunks(settings, List.of(ChunkPos.asLong(0, 0), ChunkPos.asLong(-11, 7)));
-    }
-
-    @Test
-    void endChunksMatchCpuNoiseChunkExactly() throws Exception {
-        NoiseGeneratorSettings settings = registries.lookupOrThrow(Registries.NOISE_SETTINGS)
-                .getOrThrow(NoiseGeneratorSettings.END)
-                .value();
-        verifyChunks(settings, List.of(ChunkPos.asLong(0, 0), ChunkPos.asLong(40, -32)));
-    }
-
-    @Test
-    void alternativeVanillaNoiseSettingsMatchCpuExactly() throws Exception {
-        List<ResourceKey<NoiseGeneratorSettings>> settingsKeys = List.of(
-                NoiseGeneratorSettings.LARGE_BIOMES,
-                NoiseGeneratorSettings.AMPLIFIED,
-                NoiseGeneratorSettings.CAVES,
-                NoiseGeneratorSettings.FLOATING_ISLANDS);
-        int index = 0;
-        for (ResourceKey<NoiseGeneratorSettings> settingsKey : settingsKeys) {
-            NoiseGeneratorSettings settings = registries.lookupOrThrow(Registries.NOISE_SETTINGS)
-                    .getOrThrow(settingsKey)
-                    .value();
-            verifyChunks(settings, List.of(ChunkPos.asLong(-7 - index * 3, 9 + index * 5)));
-            index++;
-        }
-    }
-
-    @Test
-    void coarseInitialDensityKernelStillMatchesCpu() {
-        NoiseGeneratorSettings settings = overworldSettings();
-        RandomState randomState = RandomState.create(
-                settings,
-                registries.lookupOrThrow(Registries.NOISE),
-                0x5EED_1234_ABCDL);
-        DensityFunction root = randomState.router().initialDensityWithoutJaggedness();
-        DensityGraphCompileResult compiled = DensityGraphCompiler.compile(root);
+        var compiled = OpenCLAccurateProgram.compile(level, settings, state);
         assertTrue(compiled.supported(), compiled.unsupportedReason());
-        DensityGraphProgram graph = compiled.program();
-        OpenCLRuntime runtime = OpenCLRuntime.tryCreateAccurateGpu();
-        assertNotNull(runtime);
-
-        int width = 8;
-        int count = width * width;
-        int minX = -128;
-        int minZ = 64;
-        int step = 16;
-        int minY = settings.noiseSettings().minY();
-        int maxY = minY + settings.noiseSettings().height();
-        int cellHeight = settings.noiseSettings().getCellHeight();
-        int[] params = {
-                count, minY, maxY, cellHeight, minX, minZ, step, width,
-                graph.rootNode(), graph.nodes().size(),
-                graph.noiseTables().normalNoises().size(),
-                graph.noiseTables().perlinNoises().size(),
-                graph.noiseTables().improvedNoises().size(),
-                graph.splines().size()
-        };
-        OpenCLDensityProgramPayload payload = OpenCLDensityProgramPayload.from(graph);
-        synchronized (runtime.operationLock()) {
-            try (OpenCLDensityProgramBuffers graphBuffers = OpenCLDensityProgramBuffers.upload(runtime, payload);
-                 OpenCLBridge.DeviceBuffer paramsBuffer = runtime.upload(params);
-                 OpenCLBridge.DeviceBuffer scratch = runtime.allocate(
-                         OpenCLBridge.BufferAccess.READ_WRITE, (long) count * graph.nodes().size() * Double.BYTES);
-                 OpenCLBridge.DeviceBuffer output = runtime.allocate(
-                         OpenCLBridge.BufferAccess.WRITE_ONLY, (long) count * Integer.BYTES)) {
-                ArrayList<OpenCLBridge.DeviceBuffer> arguments = new ArrayList<>();
-                arguments.add(paramsBuffer);
-                arguments.addAll(graphBuffers.arguments());
-                arguments.add(scratch);
-                arguments.add(output);
-                runtime.execute(OpenCLRuntime.COARSE_HEIGHT_KERNEL, arguments, count);
-                int[] gpu = runtime.readInts(output, count);
-                for (int index = 0; index < count; index++) {
-                    int x = minX + (index % width) * step;
-                    int z = minZ + (index / width) * step;
-                    int expected = minY;
-                    for (int y = maxY; y >= minY; y -= cellHeight) {
-                        if (root.compute(new DensityFunction.SinglePointContext(x, y, z)) > 0.390625) {
-                            expected = y;
-                            break;
-                        }
-                    }
-                    assertEquals(expected, gpu[index], "coarse initial density at [" + x + "," + z + "]");
-                }
+        try (var program = compiled.program()) {
+          List<BlockPos> positions =
+              new ArrayList<>(
+                  List.of(
+                      new BlockPos(0, 0, 0),
+                      new BlockPos(-1, 0, -1),
+                      new BlockPos(-17, 0, 31),
+                      new BlockPos(1000, 0, -1000)));
+          // Cross cell/chunk boundaries and exercise sparse batches without a dense bounding box.
+          for (int i = 0; i < 32; i++) {
+            positions.add(new BlockPos(i * 127 - 2049, 0, 2047 - i * 131));
+          }
+          if (seed == 0 && preset == NoiseGeneratorSettings.OVERWORLD) {
+            verifyGradientTiling(runtime, state);
+            var request = new AccurateHeightGridRequest(-16, 0, 16, 16, 1);
+            List<AccurateSamplingProgress.Batch> progress = new ArrayList<>();
+            var grid = program.sampleGrid(runtime, request, progress::add);
+            assertEquals(4, progress.size());
+            assertEquals(256, progress.getLast().completedColumns());
+            assertEquals(256, progress.getLast().totalColumns());
+            assertEquals(64, progress.getLast().batchColumns());
+            long key = net.minecraft.world.level.ChunkPos.pack(-1, 0);
+            var chunk = program.sample(runtime, List.of(key)).get(key);
+            for (int i = 0; i < request.sampleCount(); i++) {
+              assertEquals(
+                  generator.getBaseHeight(
+                      request.blockX(i),
+                      request.blockZ(i),
+                      Heightmap.Types.WORLD_SURFACE_WG,
+                      level,
+                      state),
+                  grid.worldSurface()[i]);
+              assertEquals(
+                  generator.getBaseHeight(
+                      request.blockX(i),
+                      request.blockZ(i),
+                      Heightmap.Types.OCEAN_FLOOR_WG,
+                      level,
+                      state),
+                  grid.oceanFloor()[i]);
+              assertEquals(
+                  generator.getBaseHeight(
+                      request.blockX(i),
+                      request.blockZ(i),
+                      Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+                      level,
+                      state),
+                  grid.motionBlocking()[i]);
+              assertEquals(grid.worldSurface()[i], chunk.worldSurfaceWgAt(i));
+              assertEquals(grid.oceanFloor()[i], chunk.oceanFloorWgAt(i));
+              assertEquals(grid.motionBlocking()[i], chunk.motionBlockingNoLeavesAt(i));
             }
+            // Cover partial chunks, non-divisor steps, and rows wider than 64 chunks.
+            for (var irregular :
+                List.of(
+                    new AccurateHeightGridRequest(-17, -19, 35, 11, 3),
+                    new AccurateHeightGridRequest(-17, -19, 65, 2, 17),
+                    new AccurateHeightGridRequest(0, 0, 260, 5, 4))) {
+              var actual = program.sampleGrid(runtime, irregular, null);
+              for (int i = 0; i < irregular.sampleCount(); i++) {
+                int x = irregular.blockX(i), z = irregular.blockZ(i);
+                assertEquals(
+                    generator.getBaseHeight(x, z, Heightmap.Types.WORLD_SURFACE_WG, level, state),
+                    actual.worldSurface()[i],
+                    "surface at " + x + "," + z);
+                assertEquals(
+                    generator.getBaseHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, level, state),
+                    actual.oceanFloor()[i],
+                    "floor at " + x + "," + z);
+                assertEquals(
+                    generator.getBaseHeight(
+                        x, z, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, level, state),
+                    actual.motionBlocking()[i],
+                    "motion at " + x + "," + z);
+              }
+            }
+          }
+          var samples = program.samplePositions(runtime, positions);
+          if (seed == 0 && preset == NoiseGeneratorSettings.OVERWORLD) {
+            try (var executor = Executors.newFixedThreadPool(2)) {
+              var first = executor.submit(() -> program.samplePositions(runtime, positions));
+              var second = executor.submit(() -> program.samplePositions(runtime, positions));
+              assertEquals(samples, first.get(30, TimeUnit.SECONDS));
+              assertEquals(samples, second.get(30, TimeUnit.SECONDS));
+            }
+          }
+          for (BlockPos p : positions) {
+            var sample = samples.get(AccurateHeightSample.key(p.getX(), p.getZ()));
+            assertEquals(
+                generator.getBaseHeight(
+                    p.getX(), p.getZ(), Heightmap.Types.WORLD_SURFACE_WG, level, state),
+                sample.worldSurfaceWg(),
+                "surface " + p + " seed=" + seed);
+            assertEquals(
+                generator.getBaseHeight(
+                    p.getX(), p.getZ(), Heightmap.Types.OCEAN_FLOOR_WG, level, state),
+                sample.oceanFloorWg(),
+                "floor " + p + " seed=" + seed);
+            assertEquals(
+                generator.getBaseHeight(
+                    p.getX(), p.getZ(), Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, level, state),
+                sample.motionBlockingNoLeaves(),
+                "motion " + p + " seed=" + seed);
+          }
         }
+      }
     }
+  }
 
-    private static NoiseGeneratorSettings overworldSettings() {
-        return registries.lookupOrThrow(Registries.NOISE_SETTINGS)
-                .getOrThrow(NoiseGeneratorSettings.OVERWORLD)
-                .value();
-    }
-
-    private static void verifyChunks(NoiseGeneratorSettings settings, List<Long> chunkKeys) throws Exception {
-        RandomState randomState = RandomState.create(
-                settings,
-                registries.lookupOrThrow(Registries.NOISE),
-                0x5EED_1234_ABCDL);
-        LevelHeightAccessor heightAccessor = LevelHeightAccessor.create(
-                settings.noiseSettings().minY(),
-                settings.noiseSettings().height());
-        OpenCLAccurateProgram.CompileResult compiled = OpenCLAccurateProgram.compile(
-                heightAccessor, settings, randomState);
-        assertTrue(compiled.supported(), compiled.unsupportedReason());
-        OpenCLRuntime runtime = OpenCLRuntime.tryCreateAccurateGpu();
-        assertNotNull(runtime, "an FP64 OpenCL GPU is required for this opt-in integration test");
-
-        try (OpenCLAccurateProgram program = compiled.program()) {
-            Map<Long, AccurateHeightChunk> gpuChunks = program.sample(runtime, chunkKeys);
-            Map<Long, AccurateHeightChunk> cpuChunks = sampleCpuChunks(
-                    heightAccessor, settings, randomState, chunkKeys);
-            for (long chunkKey : chunkKeys) {
-                AccurateHeightChunk gpu = gpuChunks.get(chunkKey);
-                AccurateHeightChunk cpu = cpuChunks.get(chunkKey);
-                assertNotNull(gpu);
-                assertNotNull(cpu);
-                int chunkX = ChunkPos.getX(chunkKey);
-                int chunkZ = ChunkPos.getZ(chunkKey);
-                for (int index = 0; index < AccurateHeightChunk.COLUMN_COUNT; index++) {
-                    int x = (chunkX << 4) + (index & 15);
-                    int z = (chunkZ << 4) + (index >> 4);
-                    assertEquals(cpu.worldSurfaceWgAt(index), gpu.worldSurfaceWgAt(index),
-                            "WORLD_SURFACE_WG at [" + x + "," + z + "]");
-                    assertEquals(cpu.oceanFloorWgAt(index), gpu.oceanFloorWgAt(index),
-                            "OCEAN_FLOOR_WG at [" + x + "," + z + "]");
-                    assertEquals(cpu.motionBlockingNoLeavesAt(index), gpu.motionBlockingNoLeavesAt(index),
-                            "MOTION_BLOCKING_NO_LEAVES at [" + x + "," + z + "]");
-                }
-            }
-
-            List<BlockPos> sparsePositions = new ArrayList<>(chunkKeys.size() * 4);
-            for (long chunkKey : chunkKeys) {
-                int chunkX = ChunkPos.getX(chunkKey) << 4;
-                int chunkZ = ChunkPos.getZ(chunkKey) << 4;
-                sparsePositions.add(new BlockPos(chunkX + 1, 0, chunkZ + 2));
-                sparsePositions.add(new BlockPos(chunkX + 7, 0, chunkZ + 11));
-                sparsePositions.add(new BlockPos(chunkX + 12, 0, chunkZ + 4));
-                sparsePositions.add(new BlockPos(chunkX + 15, 0, chunkZ + 15));
-            }
-            Map<Long, AccurateHeightSample> sparseGpu = program.samplePositions(runtime, sparsePositions);
-            for (BlockPos position : sparsePositions) {
-                long chunkKey = ChunkPos.asLong(position.getX() >> 4, position.getZ() >> 4);
-                AccurateHeightChunk cpu = cpuChunks.get(chunkKey);
-                AccurateHeightSample gpu = sparseGpu.get(AccurateHeightSample.key(position.getX(), position.getZ()));
-                assertNotNull(cpu);
-                assertNotNull(gpu);
-                assertEquals(cpu.worldSurfaceWg(position.getX(), position.getZ()), gpu.worldSurfaceWg(),
-                        "sparse WORLD_SURFACE_WG at [" + position.getX() + "," + position.getZ() + "]");
-                assertEquals(cpu.oceanFloorWg(position.getX(), position.getZ()), gpu.oceanFloorWg(),
-                        "sparse OCEAN_FLOOR_WG at [" + position.getX() + "," + position.getZ() + "]");
-                assertEquals(cpu.motionBlockingNoLeaves(position.getX(), position.getZ()), gpu.motionBlockingNoLeaves(),
-                        "sparse MOTION_BLOCKING_NO_LEAVES at [" + position.getX() + "," + position.getZ() + "]");
-            }
+  private static void verifyGradientTiling(OpenCLRuntime runtime, RandomState state) {
+    for (var tiling : net.minecraft.world.level.levelgen.densityfunction.TilingMode.values()) {
+      for (int direction : new int[] {1, -1}) {
+        var gradient =
+            new net.minecraft.world.level.levelgen.densityfunction.generator.GradientFunction(
+                Direction.Axis.X, tiling, -4 * direction, 4 * direction, -2.0f, 3.0f);
+        int[] xyz = new int[65 * 3];
+        for (int i = 0; i < 65; i++) {
+          xyz[i * 3] = i - 32;
         }
-    }
-
-    private static Map<Long, AccurateHeightChunk> sampleCpuChunks(LevelHeightAccessor heightAccessor,
-                                                                  NoiseGeneratorSettings settings,
-                                                                  RandomState randomState,
-                                                                  List<Long> chunkKeys) throws Exception {
-        Class<?> samplerType = Class.forName(
-                "net.shiroha233.roadweaver.terrain.accurate.NoiseChunkHeightSampler");
-        Method create = samplerType.getDeclaredMethod(
-                "create", LevelHeightAccessor.class, NoiseGeneratorSettings.class, RandomState.class);
-        create.setAccessible(true);
-        Object sampler = create.invoke(null, heightAccessor, settings, randomState);
-        Method sampleChunk = samplerType.getDeclaredMethod("sampleChunk", int.class, int.class);
-        sampleChunk.setAccessible(true);
-        LinkedHashMap<Long, AccurateHeightChunk> result = new LinkedHashMap<>();
-        for (long chunkKey : chunkKeys) {
-            result.put(chunkKey, (AccurateHeightChunk) sampleChunk.invoke(
-                    sampler, ChunkPos.getX(chunkKey), ChunkPos.getZ(chunkKey)));
+        try (var sampler =
+            new OpenCLDensitySampler(new DensityGraphCompiler(state).compile(gradient))) {
+          float[] values = sampler.sample(runtime, xyz, OpenCLSubmissionPriority.COARSE);
+          for (int i = 0; i < values.length; i++) {
+            assertEquals(
+                state.sampleBlockValueUncached(gradient, xyz[i * 3], 0, 0),
+                values[i],
+                tiling + " direction=" + direction + " x=" + xyz[i * 3]);
+          }
         }
-        return result;
+      }
     }
+  }
 }

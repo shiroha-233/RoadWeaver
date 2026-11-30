@@ -83,9 +83,9 @@ dependencies {
 
 	// 仅合并 OpenCL binding；客户端复用 Minecraft 的 LWJGL，专服缺少 LWJGL 时自动回退 CPU。
 	// shadowJar 会移除 binding 的 module-info，避免专服启动时强制解析 org.lwjgl 模块。
-	compileOnly("org.lwjgl:lwjgl-opencl:3.3.3") { transitive = false }
-	shadowLwjglOpenCl("org.lwjgl:lwjgl-opencl:3.3.3") { transitive = false }
-	runtimeOnly("org.lwjgl:lwjgl-opencl:3.3.3") { transitive = false }
+	compileOnly("org.lwjgl:lwjgl-opencl:${rootProject.lwjgl_version}") { transitive = false }
+	shadowLwjglOpenCl("org.lwjgl:lwjgl-opencl:${rootProject.lwjgl_version}") { transitive = false }
+	runtimeOnly("org.lwjgl:lwjgl-opencl:${rootProject.lwjgl_version}") { transitive = false }
 }
 
 tasks.named('processResources', ProcessResources).configure {
