@@ -1,6 +1,7 @@
 package net.shiroha233.roadweaver.map.tile.render;
 
 import net.minecraft.core.Holder;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.biome.Biome;
 
 import java.util.Collections;
@@ -35,7 +36,7 @@ public final class TerrainTilePalette {
     };
 
     /** 写时复制的不可变快照，使逐采样点读取无锁。 */
-    private static volatile Map<Holder<Biome>, Integer> BIOME_CATEGORY_CACHE = Map.of();
+    private static volatile Map<ResourceKey<Biome>, Integer> BIOME_CATEGORY_CACHE = Map.of();
     private static final Object BIOME_CATEGORY_MUTEX = new Object();
 
     public static int colorFor(Holder<Biome> biome,
@@ -89,17 +90,19 @@ public final class TerrainTilePalette {
     /** 返回该生物群系的颜色分类。 */
     private static int biomeCategory(Holder<Biome> biome) {
         if (biome == null) return CAT_BY_HEIGHT;
-        Integer cached = BIOME_CATEGORY_CACHE.get(biome);
+        ResourceKey<Biome> key = biome.unwrapKey().orElse(null);
+        if (key == null) return CAT_BY_HEIGHT;
+        Integer cached = BIOME_CATEGORY_CACHE.get(key);
         if (cached != null) return cached;
-        return cacheAndResolve(biome);
+        return cacheAndResolve(key);
     }
 
-    private static int cacheAndResolve(Holder<Biome> biome) {
-        int resolved = resolveCategory(biome);
+    private static int cacheAndResolve(ResourceKey<Biome> key) {
+        int resolved = resolveCategory(key.location().getPath());
         synchronized (BIOME_CATEGORY_MUTEX) {
-            IdentityHashMap<Holder<Biome>, Integer> next = new IdentityHashMap<>();
+            IdentityHashMap<ResourceKey<Biome>, Integer> next = new IdentityHashMap<>();
             next.putAll(BIOME_CATEGORY_CACHE);
-            next.put(biome, resolved);
+            next.put(key, resolved);
             // 用 unmodifiableMap 包装而非 Map.copyOf，后者会丢失身份比较语义
             BIOME_CATEGORY_CACHE = Collections.unmodifiableMap(next);
         }
@@ -107,8 +110,7 @@ public final class TerrainTilePalette {
     }
 
     /** 冷路径：仅在某生物群系首次出现时执行。 */
-    private static int resolveCategory(Holder<Biome> biome) {
-        String biomePath = biomePath(biome);
+    private static int resolveCategory(String biomePath) {
         if (biomePath.isEmpty()) return CAT_BY_HEIGHT;
         if (biomePath.contains("snow") || biomePath.contains("frozen") || biomePath.contains("ice")) {
             return CAT_SNOW;
@@ -132,11 +134,6 @@ public final class TerrainTilePalette {
             return CAT_TAIGA;
         }
         return CAT_BY_HEIGHT;
-    }
-
-    private static String biomePath(Holder<Biome> biome) {
-        if (biome == null) return "";
-        return biome.unwrapKey().map(key -> key.location().getPath()).orElse("");
     }
 
     private static int mix(int from, int to, double t) {
