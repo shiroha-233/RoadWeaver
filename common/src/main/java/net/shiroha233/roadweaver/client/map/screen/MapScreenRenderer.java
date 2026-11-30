@@ -17,7 +17,6 @@ import net.shiroha233.roadweaver.client.map.render.MapSamplingNoticeOverlayRende
 import net.shiroha233.roadweaver.client.map.render.MapSamplingOverlayRenderer;
 import net.shiroha233.roadweaver.client.map.render.MapStatusRenderer;
 import net.shiroha233.roadweaver.client.map.ui.MapWorkspacePanel;
-import net.shiroha233.roadweaver.client.map.view.MapViewportController;
 import net.shiroha233.roadweaver.client.ui.Rect;
 import net.shiroha233.roadweaver.core.model.ConnectionStatus;
 import net.shiroha233.roadweaver.core.model.StructureConnection;
@@ -48,9 +47,10 @@ final class MapScreenRenderer {
         int right = screen.width;
         int bottom = screen.height;
         Minecraft minecraft = screen.client();
-        TerrainSamplingSessionSnapshot samplingSession = screen.syncTerrainLayer(minecraft);
-        MapViewportController.requestTerrainTiles(minecraft, screen.terrainTiles(), screen.view(), contentW, contentH);
         ServerLevel samplingLevel = screen.singleplayerLevel();
+        TerrainSamplingSessionSnapshot samplingSession =
+            screen.terrainTiles().syncSamplingLayer(samplingLevel);
+        screen.terrainTiles().request(samplingLevel, screen.view(), contentW, contentH);
         MapSamplingSnapshot mapSamplingSnapshot = screen.sampling().snapshot();
         List<AutomaticPlanningSamplingBounds> automaticPlanningSamplingBounds =
                 activeAutomaticPlanningSamplingBounds(samplingLevel, screen.data().dimensionId());

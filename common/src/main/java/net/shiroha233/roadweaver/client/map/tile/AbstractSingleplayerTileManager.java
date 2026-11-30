@@ -1,15 +1,12 @@
 package net.shiroha233.roadweaver.client.map.tile;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.HashSet;
-import java.util.Set;
+import java.util.List;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.shiroha233.roadweaver.client.map.MapView;
-import net.shiroha233.roadweaver.map.tile.core.MapTileAoi;
 import net.shiroha233.roadweaver.map.tile.core.MapTileCoord;
 import net.shiroha233.roadweaver.map.tile.core.MapTileLayer;
 import net.shiroha233.roadweaver.map.tile.core.MapTileRect;
@@ -20,25 +17,38 @@ import net.shiroha233.roadweaver.map.tile.storage.ServerMapTileStorage;
 public abstract class AbstractSingleplayerTileManager {
   private ServerLevel level;
   private MapTileRect visibleRect;
-  private int zoom;
+  private List<VisibleTile> visibleTiles = List.of();
   private boolean lastRenderHadTexture;
 
-  public synchronized void request(
-      ServerLevel level, MapTileAoi aoi, MapView view, int contentW, int contentH) {
+  /** 更新视口内的瓦片路径。 */
+  public void request(ServerLevel level, MapView view, int contentW, int contentH) {
     if (level == null || view == null || contentW <= 0 || contentH <= 0) {
+      clear();
       return;
     }
+    int minX = (int) Math.floor(view.getMinX());
+    int minZ = (int) Math.floor(view.getMinZ());
+    int maxX = (int) Math.ceil(view.getMaxX());
+    int maxZ = (int) Math.ceil(view.getMaxZ());
     int nextZoom = chooseZoom(view, contentW, contentH);
+    int tileSize = MapTileScheme.blocksPerTile(nextZoom);
+    if (this.level == level
+        && visibleRect != null
+        && visibleRect.zoom() == nextZoom
+        && visibleRect.minTileX() == Math.floorDiv(minX, tileSize)
+        && visibleRect.minTileZ() == Math.floorDiv(minZ, tileSize)
+        && visibleRect.maxTileX() == Math.floorDiv(maxX, tileSize)
+        && visibleRect.maxTileZ() == Math.floorDiv(maxZ, tileSize)) {
+      return;
+    }
     MapTileRect viewRect =
-        MapTileScheme.tileRectForBlockRect(
-            nextZoom,
-            (int) Math.floor(view.getMinX()),
-            (int) Math.floor(view.getMinZ()),
-            (int) Math.ceil(view.getMaxX()),
-            (int) Math.ceil(view.getMaxZ()));
+        MapTileScheme.tileRectForBlockRect(nextZoom, minX, minZ, maxX, maxZ);
     this.level = level;
     this.visibleRect = viewRect;
-    this.zoom = nextZoom;
+    MapTileLayer selectedLayer = layer();
+    this.visibleTiles = viewRect.coords().stream()
+        .map(coord -> new VisibleTile(coord, ServerMapTileStorage.path(level, selectedLayer, coord)))
+        .toList();
   }
 
   public void render(
@@ -54,27 +64,21 @@ public abstract class AbstractSingleplayerTileManager {
       return;
     }
     lastRenderHadTexture = false;
-    Set<String> viewportKeys = new HashSet<>();
-
-    for (MapTileCoord coord : visibleRect.coords()) {
-      Path path = ServerMapTileStorage.path(level, layer(), coord);
-      if (path == null || !Files.exists(path)) continue;
-
-      String key = path.toAbsolutePath().normalize().toString();
-      viewportKeys.add(key);
-
-      Identifier texture = ClientMapTileTextureCache.getOrLoad(mc, path, true);
-      if (texture == null) continue;
+    long now = System.nanoTime();
+    for (int i = 0; i < visibleTiles.size(); i++) {
+      VisibleTile tile = visibleTiles.get(i);
+      Identifier texture = ClientMapTileTextureCache.getOrLoad(mc, tile.path(), now);
+      if (texture == null) {
+        continue;
+      }
 
       lastRenderHadTexture = true;
-      blitTile(g, texture, coord, view, mapX, mapY, contentW, contentH);
+      blitTile(g, texture, tile.coord(), view, mapX, mapY, contentW, contentH);
     }
-
-    ClientMapTileTextureCache.trimToViewport(mc, viewportKeys);
   }
 
   public int zoom() {
-    return zoom;
+    return visibleRect == null ? 0 : visibleRect.zoom();
   }
 
   public MapTileRect visibleRect() {
@@ -85,10 +89,10 @@ public abstract class AbstractSingleplayerTileManager {
     return lastRenderHadTexture;
   }
 
-  public synchronized void clear() {
+  public void clear() {
     this.level = null;
     this.visibleRect = null;
-    this.zoom = 0;
+    this.visibleTiles = List.of();
     this.lastRenderHadTexture = false;
   }
 
@@ -115,7 +119,6 @@ public abstract class AbstractSingleplayerTileManager {
     int drawY = Math.min(y0, y1);
     int drawW = Math.max(1, Math.abs(x1 - x0));
     int drawH = Math.max(1, Math.abs(y1 - y0));
-    // 26.3 的 blit 接收矩形端点（x0, y0, x1, y1）和归一化 UV。
     g.blit(texture, drawX, drawY, drawX + drawW, drawY + drawH, 0.0F, 1.0F, 0.0F, 1.0F);
   }
 
@@ -123,8 +126,12 @@ public abstract class AbstractSingleplayerTileManager {
     double ppbX = view.pxPerBlockX(contentW);
     double ppbZ = view.pxPerBlockZ(contentH);
     double ppb = Math.min(ppbX, ppbZ);
-    if (ppb <= 0) return MapTileScheme.MIN_ZOOM;
+    if (ppb <= 0) {
+      return MapTileScheme.MIN_ZOOM;
+    }
     double blocksPerPixel = 1.0 / ppb;
     return MapTileScheme.zoomForBlocksPerPixel(blocksPerPixel);
   }
+
+  private record VisibleTile(MapTileCoord coord, Path path) {}
 }

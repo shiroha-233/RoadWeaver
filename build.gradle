@@ -1,4 +1,7 @@
 // 根项目配置 - 多模块项目（Minecraft 26.3：官方 jar 已去混淆，构建不需要 remap）
+import net.fabricmc.loom.build.nesting.NestableJarGenerationTask
+import net.fabricmc.loom.task.NestJarsAction
+
 plugins {
 	id 'architectury-plugin' version '3.5.170'
 	id 'dev.architectury.loom-no-remap' version '1.17.491' apply false
@@ -112,6 +115,15 @@ allprojects {
 
 subprojects {
 	apply plugin: 'dev.architectury.loom-no-remap'
+
+	plugins.withId('com.gradleup.shadow') {
+		tasks.named('shadowJar', Jar).configure { shadowArchive ->
+			def includeJars = tasks.named('processIncludeJars', NestableJarGenerationTask)
+			def nestedJars = fileTree(includeJars.flatMap { it.outputDirectory }).matching { include '*.jar' }
+			shadowArchive.dependsOn includeJars
+			NestJarsAction.addToTask(shadowArchive, nestedJars, loom.platform.get())
+		}
+	}
 
 	tasks.named('clean').configure {
 		dependsOn rootProject.tasks.named('cleanLegacyIdeOutputs')

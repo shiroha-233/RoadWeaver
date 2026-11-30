@@ -17,6 +17,7 @@ import net.shiroha233.roadweaver.client.debug.RawPathDebugOverlay;
 import net.shiroha233.roadweaver.client.map.screen.RoadMapScreen;
 import net.shiroha233.roadweaver.client.map.cache.ClientMapNotes;
 import net.shiroha233.roadweaver.client.map.cache.MapSnapshotCache;
+import net.shiroha233.roadweaver.client.map.tile.ClientMapTileTextureCache;
 
 @EventBusSubscriber(modid = RoadWeaver.MOD_ID, value = Dist.CLIENT)
 public class ClientInit {
@@ -70,6 +71,7 @@ public class ClientInit {
             ClientMapAccessGuard.reset();
             MapSnapshotCache.clearNow();
             ClientMapNotes.onWorldLeave();
+            ClientMapTileTextureCache.clear(Minecraft.getInstance());
         }
 
         @SubscribeEvent

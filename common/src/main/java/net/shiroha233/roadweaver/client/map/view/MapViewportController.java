@@ -6,11 +6,8 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.shiroha233.roadweaver.client.map.MapView;
 import net.shiroha233.roadweaver.client.map.cache.MapSnapshotCache;
-import net.shiroha233.roadweaver.client.map.tile.SingleplayerTerrainTileManager;
 import net.shiroha233.roadweaver.core.model.RequestRect;
 import net.shiroha233.roadweaver.map.data.MapSnapshot;
-import net.shiroha233.roadweaver.map.tile.core.MapTileAoi;
-import net.shiroha233.roadweaver.map.tile.core.MapTileAoiLocator;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -127,19 +124,4 @@ public final class MapViewportController {
         return server.getLevel(mc.level.dimension());
     }
 
-    public static void requestTerrainTiles(Minecraft mc,
-                                           SingleplayerTerrainTileManager terrainTiles,
-                                           MapView view,
-                                           int contentW,
-                                           int contentH) {
-        if (mc == null || terrainTiles == null || view == null) return;
-        ServerLevel level = resolveSingleplayerLevel(mc);
-        if (level == null) return;
-
-        int cx = mc.player != null ? (int) Math.round(mc.player.getX()) : 0;
-        int cz = mc.player != null ? (int) Math.round(mc.player.getZ()) : 0;
-        int radiusBlocks = MapTileAoiLocator.dynamicPlanningRadiusBlocks();
-        MapTileAoi aoi = new MapTileAoi(level.dimension().identifier(), cx, cz, radiusBlocks);
-        terrainTiles.request(level, aoi, view, contentW, contentH);
-    }
 }
