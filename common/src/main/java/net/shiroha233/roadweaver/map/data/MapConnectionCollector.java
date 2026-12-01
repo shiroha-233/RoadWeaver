@@ -4,7 +4,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.shiroha233.roadweaver.core.model.StructureConnection;
-import net.shiroha233.roadweaver.persistence.WorldDataProvider;
+import net.shiroha233.roadweaver.persistence.StructureFileStorage;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -16,8 +16,7 @@ public final class MapConnectionCollector {
 
     public static List<StructureConnection> collect(ServerLevel level, int minBlockX, int minBlockZ, int maxBlockX, int maxBlockZ) {
         if (level == null || !Level.OVERWORLD.equals(level.dimension())) return List.of();
-        WorldDataProvider provider = WorldDataProvider.getInstance();
-        List<StructureConnection> connections = provider.getStructureConnections(level);
+        List<StructureConnection> connections = StructureFileStorage.getStructureConnections(level);
 
         ArrayList<StructureConnection> out = new ArrayList<>();
         if (connections != null) {

@@ -11,6 +11,7 @@ import net.minecraft.world.level.Level;
 import net.shiroha233.roadweaver.config.structure.StructureDiscoveryService;
 import net.shiroha233.roadweaver.generation.IdleRoadGenerationService;
 import net.shiroha233.roadweaver.generation.InitialGenManager;
+import net.shiroha233.roadweaver.map.atlas.AtlasWorld;
 import net.shiroha233.roadweaver.generation.RoadGenerationService;
 import net.shiroha233.roadweaver.lifecycle.CacheManager;
 import net.shiroha233.roadweaver.planning.RoadPlanningService;
@@ -37,6 +38,7 @@ public final class ServerPlanningHooks {
           ServerLevel level = server.getLevel(net.minecraft.world.level.Level.OVERWORLD);
           if (level == null) return;
 
+          AtlasWorld.start(level);
           StructureDiscoveryService.discoverFromLevel(level);
           RoadPlanningService.resumePending(level);
 
@@ -77,12 +79,14 @@ public final class ServerPlanningHooks {
           if (level != null) {
             IdleRoadGenerationService.tick(level);
             RoadGenerationService.tick(level);
+            AtlasWorld.tick(level);
             SignTextService.tick(level);
           }
         });
 
     ServerLifecycleEvents.SERVER_STOPPING.register(
         server -> {
+          AtlasWorld.close(server.overworld());
           ThreadPoolManager.onServerStopping();
           RoadGenerationService.onServerStopping();
           RoadPlanningService.resetAll();

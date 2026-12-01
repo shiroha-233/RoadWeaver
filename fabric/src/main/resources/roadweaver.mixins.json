@@ -5,6 +5,9 @@
   "compatibilityLevel": "JAVA_25",
   "plugin": "net.shiroha233.roadweaver.mixin.MixinConfigPlugin",
   "mixins": [
+    "atlas.PlayerChunkSenderMixin",
+    "atlas.ServerChunkCacheMixin",
+    "atlas.ServerLevelUnloadMixin",
     "fabric.MinecraftServerMixin",
     "fabric.TreeFeatureMixin",
     "fabric.HugeMushroomFeatureMixin",
@@ -20,6 +23,8 @@
     "fabric.StructureManagerAccessor"
   ],
   "client": [
+    "atlas.AtlasGameRendererMixin",
+    "atlas.AtlasPipelineMixin",
     "fabric.CreateWorldScreenMixin",
     "fabric.CreateWorldScreenInitMixin",
     "fabric.LevelLoadingScreenMixin",

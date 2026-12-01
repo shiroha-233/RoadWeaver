@@ -8,11 +8,7 @@ import net.minecraft.client.KeyMapping;
 import net.shiroha233.roadweaver.client.map.ClientMapAccessGuard;
 import net.shiroha233.roadweaver.client.debug.RawPathDebugOverlay;
 import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
-import net.shiroha233.roadweaver.client.map.screen.RoadMapScreen;
-import net.shiroha233.roadweaver.client.map.cache.ClientMapNotes;
-import net.shiroha233.roadweaver.client.map.cache.MapDataStorage;
-import net.shiroha233.roadweaver.client.map.cache.MapSnapshotCache;
-import net.shiroha233.roadweaver.client.map.tile.ClientMapTileTextureCache;
+import net.shiroha233.roadweaver.client.atlas.AtlasScreen;
 import net.shiroha233.roadweaver.network.fabric.MapNetwork;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.resources.Identifier;
@@ -31,19 +27,11 @@ public class ClientInit implements ClientModInitializer {
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             RawPathDebugOverlay.reset();
             ClientMapAccessGuard.reset();
-            MapSnapshotCache.setCurrentWorldId(MapDataStorage.getWorldId());
-            MapSnapshotCache.clearNow();
-            ClientMapTileTextureCache.clear(client);
-            ClientMapNotes.onWorldJoin();
         });
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             RawPathDebugOverlay.reset();
             ClientMapAccessGuard.reset();
-            MapSnapshotCache.clearNow();
-            MapSnapshotCache.setCurrentWorldId(null);
-            ClientMapTileTextureCache.clear(client);
-            ClientMapNotes.onWorldLeave();
         });
 
         KeyMapping.Category keyCategory = KeyMapping.Category.register(
@@ -65,12 +53,12 @@ public class ClientInit implements ClientModInitializer {
                 while (DEBUG_RAW_PATHS.consumeClick()) RawPathDebugOverlay.toggle(client);
             }
             RawPathDebugOverlay.tick(client);
-            if (client.gui.screen() instanceof RoadMapScreen) return;
+            if (client.gui.screen() instanceof AtlasScreen) return;
             while (OPEN_MAP.consumeClick()) {
                 if (!ClientMapAccessGuard.canOpen(client)) {
                     continue;
                 }
-                client.gui.setScreen(new RoadMapScreen());
+                client.gui.setScreen(new AtlasScreen());
             }
         });
     }

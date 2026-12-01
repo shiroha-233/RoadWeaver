@@ -342,7 +342,7 @@ public final class ThreadPoolManager {
 
     private static int resolveMapWorkerThreads() {
         int available = Runtime.getRuntime().availableProcessors();
-        return Math.max(1, Math.min(2, available - 1));
+        return Math.clamp(available / 2, 1, 4);
     }
 
     private static final class RoleExecutorService extends AbstractExecutorService {

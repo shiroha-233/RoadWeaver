@@ -5,6 +5,9 @@
   "compatibilityLevel": "JAVA_25",
   "plugin": "net.shiroha233.roadweaver.mixin.MixinConfigPlugin",
   "mixins": [
+    "atlas.PlayerChunkSenderMixin",
+    "atlas.ServerChunkCacheMixin",
+    "atlas.ServerLevelUnloadMixin",
     "neoforge.MinecraftServerMixin",
     "neoforge.TreeFeatureMixin",
     "neoforge.HugeMushroomFeatureMixin",
@@ -20,6 +23,8 @@
     "neoforge.rtf.RTFBushFeatureMixin"
   ],
   "client": [
+    "atlas.AtlasGameRendererMixin",
+    "atlas.AtlasPipelineMixin",
     "neoforge.CreateWorldScreenMixin",
     "neoforge.CreateWorldScreenInitMixin",
     "neoforge.LevelLoadingScreenMixin",

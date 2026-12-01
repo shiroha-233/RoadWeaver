@@ -11,7 +11,6 @@ import net.shiroha233.roadweaver.core.model.ConnectionStatus;
 import net.shiroha233.roadweaver.core.model.PlannedPathKey;
 import net.shiroha233.roadweaver.core.model.RoadData;
 import net.shiroha233.roadweaver.core.model.StructureConnection;
-import net.shiroha233.roadweaver.map.MapPatchService;
 import net.shiroha233.roadweaver.persistence.ConnectionListUpdater;
 import net.shiroha233.roadweaver.persistence.WorldDataProvider;
 import net.shiroha233.roadweaver.planning.RoadPlanningService;
@@ -204,12 +203,6 @@ public final class RoadGenerationService {
     private static StructureConnection updateConnectionStatus(ServerLevel level, StructureConnection conn,
                                                                ConnectionStatus status, ConnectionStatus... allowedFrom) {
         StructureConnection updated = ConnectionListUpdater.transition(level, conn, status, allowedFrom);
-        if (updated != null) {
-            MapPatchService.publishConnection(level, updated);
-            if (status == ConnectionStatus.COMPLETED) {
-                MapPatchService.publishRoadForConnectionAsync(level, updated);
-            }
-        }
         return updated;
     }
 

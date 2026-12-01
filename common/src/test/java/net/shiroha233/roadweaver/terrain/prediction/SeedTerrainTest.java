@@ -3,6 +3,7 @@ package net.shiroha233.roadweaver.terrain.prediction;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -60,8 +61,6 @@ import net.shiroha233.roadweaver.config.sub.TerrainSamplingMode;
 import net.shiroha233.roadweaver.core.model.ConnectionStatus;
 import net.shiroha233.roadweaver.core.model.PlannedPathKey;
 import net.shiroha233.roadweaver.core.model.StructureConnection;
-import net.shiroha233.roadweaver.map.tile.core.MapTileLayer;
-import net.shiroha233.roadweaver.map.tile.core.MapTileScheme;
 import net.shiroha233.roadweaver.persistence.WorldgenFingerprint;
 import net.shiroha233.roadweaver.planning.RegionPlan;
 import net.shiroha233.roadweaver.planning.path.FilePlannedPathStore;
@@ -368,15 +367,17 @@ class SeedTerrainTest {
   }
 
   @Test
-  void predictionLayerAddsTwoZoomsAndKeepsLegacyCoordinates() {
-    int fine = MapTileLayer.TERRAIN_PREDICTED.minZoom();
-    assertEquals(1, MapTileScheme.blocksPerPixel(fine));
-    assertEquals(2, MapTileScheme.blocksPerPixel(fine + 1));
-    assertEquals(4, MapTileScheme.blocksPerPixel(MapTileLayer.TERRAIN_ACCURATE.minZoom()));
-    var tile = MapTileScheme.tileAtBlock(fine, -1, -256);
-    assertEquals(-1, tile.tileX());
-    assertEquals(-1, tile.tileZ());
-    assertEquals(-1, MapTileScheme.sampleBlockX(tile, 255));
+  void atlasReadNeverPredictsMissingOrDamagedTiles(@TempDir Path dir) throws Exception {
+    Path broken = dir.resolve("-1/-1.rwt");
+    Files.createDirectories(broken.getParent());
+    Files.write(broken, new byte[] {1, 2, 3});
+    try (var store = new PredictionStore(dir, "atlas", 1, (x, z) -> {
+      throw new AssertionError("Map reads cannot run the predictor");
+    }, 1)) {
+      assertNull(store.readExisting(-1, -1));
+      assertNull(store.readExisting(0, 0));
+      assertEquals(3, Files.size(broken));
+    }
   }
 
   @Test

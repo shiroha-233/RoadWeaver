@@ -1,10 +1,7 @@
 package net.shiroha233.roadweaver;
 
-import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.common.Mod;
-import net.neoforged.fml.loading.FMLEnvironment;
-import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
@@ -45,22 +42,10 @@ public class RoadWeaver {
 
         ServerPlanningHooks.register(modEventBus);
 
-        if (FMLEnvironment.getDist() == Dist.CLIENT) {
-            NeoForge.EVENT_BUS.addListener(RoadWeaver::onClientLoggingIn);
-            NeoForge.EVENT_BUS.addListener(RoadWeaver::onClientLoggingOut);
-        }
     }
 
     public static Logger getLogger() {
         return LOGGER;
-    }
-
-    private static void onClientLoggingIn(ClientPlayerNetworkEvent.LoggingIn event) {
-        net.shiroha233.roadweaver.client.map.cache.MapSnapshotCache.clearNow();
-    }
-
-    private static void onClientLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
-        net.shiroha233.roadweaver.client.map.cache.MapSnapshotCache.clearNow();
     }
 
     private void onRegisterCommands(RegisterCommandsEvent event) {

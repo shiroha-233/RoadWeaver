@@ -10,6 +10,7 @@ import net.shiroha233.roadweaver.terrain.accurate.AccurateHeightSample;
 import net.shiroha233.roadweaver.terrain.accurate.AccurateSampleStore;
 import net.shiroha233.roadweaver.persistence.WorldgenFingerprint;
 import net.shiroha233.roadweaver.persistence.WorldgenFingerprintService;
+import net.shiroha233.roadweaver.map.atlas.SampleCatalog;
 import net.shiroha233.roadweaver.util.StripedLocks;
 import net.shiroha233.roadweaver.util.FileStorageIO;
 import net.shiroha233.roadweaver.util.FileStoragePathResolver;
@@ -49,6 +50,7 @@ public final class FileBackedAccurateSampleStore implements AccurateSampleStore 
     private final Path dimensionRoot;
     private final Path namespaceRoot;
     private final WorldgenFingerprint fingerprint;
+    private final ServerLevel level;
     private final Object decodedTileCacheLock = new Object();
     private final Map<TileCoord, SparseTile> decodedTileCache = new LinkedHashMap<>(32, 0.75F, true) {
         @Override
@@ -64,7 +66,7 @@ public final class FileBackedAccurateSampleStore implements AccurateSampleStore 
         try {
             return new FileBackedAccurateSampleStore(
                     FileStoragePathResolver.categoryRoot(level, CATEGORY),
-                    fingerprint);
+                    fingerprint, true, level);
         } catch (RuntimeException failure) {
             LOGGER.warn("初始化精确样本文件存储失败，回退为仅内存缓存", failure);
             return AccurateSampleStore.noop();
@@ -82,10 +84,43 @@ public final class FileBackedAccurateSampleStore implements AccurateSampleStore 
     }
 
     public FileBackedAccurateSampleStore(Path dimensionRoot, WorldgenFingerprint fingerprint) {
+        this(dimensionRoot, fingerprint, true, null);
+    }
+
+    private FileBackedAccurateSampleStore(Path dimensionRoot, WorldgenFingerprint fingerprint,
+                                          boolean initialize, ServerLevel level) {
         this.dimensionRoot = Objects.requireNonNull(dimensionRoot, "dimensionRoot").toAbsolutePath().normalize();
         this.fingerprint = Objects.requireNonNull(fingerprint, "fingerprint");
         this.namespaceRoot = this.dimensionRoot.resolve(fingerprint.namespace());
-        initializeNamespace();
+        this.level = level;
+        if (initialize) {
+            initializeNamespace();
+        }
+    }
+
+    /** 创建不会清理命名空间的地图读取器。 */
+    public static FileBackedAccurateSampleStore reader(ServerLevel level) {
+        return new FileBackedAccurateSampleStore(FileStoragePathResolver.categoryRoot(level, CATEGORY),
+                WorldgenFingerprintService.forLevel(level), false, null);
+    }
+
+    public boolean hasExistingTile(int tx, int tz) {
+        return Files.isRegularFile(tilePath(new TileCoord(tx, tz)));
+    }
+
+    /** 读取一个已持久化的原始采样瓦片，保留稀疏覆盖。 */
+    public Map<Integer, AccurateHeightSample> readExisting(int tx, int tz) {
+        TileCoord key = new TileCoord(tx, tz);
+        Path file = tilePath(key);
+        if (!Files.isRegularFile(file)) {
+            return Map.of();
+        }
+        try {
+            SparseTile tile = decode(key, Files.readAllBytes(file));
+            return tile == null ? Map.of() : tile.samples;
+        } catch (IOException | RuntimeException unreadable) {
+            return Map.of();
+        }
     }
 
     @Override
@@ -357,6 +392,9 @@ public final class FileBackedAccurateSampleStore implements AccurateSampleStore 
             byte[] data = encode(tile);
             FileStorageIO.writeBytesAtomic(path, data);
             cacheTile(tileCoord, tile);
+            if (level != null) {
+                SampleCatalog.published(level, tileCoord.tileX(), tileCoord.tileZ());
+            }
         } catch (IOException failure) {
             LOGGER.warn("写入精确样本瓦片失败: {}", path, failure);
         }

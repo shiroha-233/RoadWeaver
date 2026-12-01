@@ -12,7 +12,6 @@ import net.shiroha233.roadweaver.core.model.ConnectionStatus;
 import net.shiroha233.roadweaver.core.model.PlannedPathKey;
 import net.shiroha233.roadweaver.core.model.StructureConnection;
 import net.shiroha233.roadweaver.core.model.StructureInfo;
-import net.shiroha233.roadweaver.map.MapPatchService;
 import net.shiroha233.roadweaver.map.StructureIndexService;
 import net.shiroha233.roadweaver.persistence.ConnectionListUpdater;
 import net.shiroha233.roadweaver.persistence.StructureFileStorage;
@@ -529,7 +528,6 @@ public final class RoadPlanningService {
             existing.addAll(merged);
             return Optional.of(Boolean.TRUE);
         }) != null;
-        if (changed) publishNewConnections(level, before.get(), snapshot);
     }
 
     private static List<StructureConnection> mergeConnections(List<StructureConnection> existing, List<StructureConnection> incoming) {
@@ -546,26 +544,6 @@ public final class RoadPlanningService {
             }
         }
         return out;
-    }
-
-    private static void publishNewConnections(ServerLevel level,
-                                              List<StructureConnection> existing,
-                                              List<StructureConnection> incoming) {
-        if (level == null || incoming == null || incoming.isEmpty()) return;
-        HashSet<PlannedPathKey> existingKeys = new HashSet<>();
-        if (existing != null) {
-            for (StructureConnection connection : existing) {
-                if (connection != null) {
-                    existingKeys.add(PlannedPathKey.of(connection));
-                }
-            }
-        }
-        for (StructureConnection connection : incoming) {
-            if (connection == null) continue;
-            if (existingKeys.add(PlannedPathKey.of(connection))) {
-                MapPatchService.publishConnection(level, connection);
-            }
-        }
     }
 
     private static void planRoadTerrain(ServerLevel level, RegionPlan plan,

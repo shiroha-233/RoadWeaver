@@ -1,6 +1,7 @@
 package net.shiroha233.roadweaver.terrain.coarse;
 
 import net.minecraft.server.level.ServerLevel;
+import net.shiroha233.roadweaver.map.atlas.SampleCatalog;
 import net.shiroha233.roadweaver.util.FileStorageIO;
 import net.shiroha233.roadweaver.util.FileStoragePathResolver;
 import org.slf4j.Logger;
@@ -33,11 +34,28 @@ public final class CoarseTerrainTileFileStorage {
         return null;
     }
 
+    public static CoarseTerrainTile readExisting(ServerLevel level, CoarseTerrainTileKey key) {
+        Path path = tilePath(level, key);
+        if (!Files.isRegularFile(path)) {
+            path = legacyTilePath(level, key);
+        }
+        try {
+            return Files.isRegularFile(path) ? decode(key, Files.readAllBytes(path)) : null;
+        } catch (IOException | RuntimeException invalid) {
+            return null;
+        }
+    }
+
+    public static boolean hasExistingTile(ServerLevel level, CoarseTerrainTileKey key) {
+        return Files.isRegularFile(tilePath(level, key)) || Files.isRegularFile(legacyTilePath(level, key));
+    }
+
     public static void saveTile(ServerLevel level, CoarseTerrainTile tile) {
         if (level == null || tile == null) return;
         try {
             byte[] data = encode(tile);
             FileStorageIO.writeBytesAtomic(tilePath(level, tile.key()), data);
+            SampleCatalog.published(level, tile.key());
         } catch (IOException e) {
             throw new IllegalStateException("failed to save terrain tile", e);
         }
@@ -46,6 +64,7 @@ public final class CoarseTerrainTileFileStorage {
     public static void deleteBySchemaVersion(ServerLevel level, int currentSchemaVersion) {
         if (level == null) return;
         FileStorageIO.deleteTree(FileStoragePathResolver.categoryRoot(level, CATEGORY), null, "清理旧版粗采样地形文件失败");
+        SampleCatalog.invalidated(level);
     }
 
     private static CoarseTerrainTile readFile(ServerLevel level, CoarseTerrainTileKey key) {

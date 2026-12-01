@@ -85,7 +85,6 @@ public final class StructureIndexService {
                 verifiedTotal += verified != null ? verified.size() : 0;
                 if (verified != null && !verified.isEmpty()) {
                     StructureFileStorage.addStructures(level, verified, StructureFileStorage.SOURCE_PREDICTED);
-                    MapPatchService.publishStructures(level, verified);
                 }
                 StructureFileStorage.markScanWindowDone(level, cminx, cminz, cmaxx, cmaxz);
             } catch (Throwable t) {

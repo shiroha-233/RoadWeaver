@@ -33,6 +33,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 结构状态存储：内存为权威副本，写入仅标脏，由单写者线程周期 checkpoint。
@@ -52,6 +53,7 @@ public final class StructureFileStorage {
     private static final long FLUSH_INTERVAL_MS = 2000;
 
     private static final ConcurrentHashMap<String, Entry> ENTRIES = new ConcurrentHashMap<>();
+    private static final AtomicLong MAP_REVISION = new AtomicLong();
 
     private static final class StateData {
         StructureLocationData structureLocations = new StructureLocationData(new ArrayList<>(), new ArrayList<>());
@@ -74,6 +76,7 @@ public final class StructureFileStorage {
         long flushed;
         StructureSnapshot snapshot;
         long snapshotVersion = -1;
+        long mapRevision = MAP_REVISION.incrementAndGet();
 
         Entry(Path path) { this.path = path; }
     }
@@ -258,6 +261,14 @@ public final class StructureFileStorage {
         return getStructureSnapshot(level).sourceAt(pos);
     }
 
+    /** 返回地图结构和规划连线的会话版本。 */
+    public static long mapRevision(ServerLevel level) {
+        Entry entry = entry(level);
+        synchronized (entry.lock) {
+            return entry.mapRevision;
+        }
+    }
+
     public static List<StructureInfo> queryRect(ServerLevel level, int minBlockX, int minBlockZ, int maxBlockX, int maxBlockZ, int... sources) {
         if (level == null) return List.of();
         Set<Integer> filter = normalizeSources(sources);
@@ -329,6 +340,7 @@ public final class StructureFileStorage {
             Map<Long, Integer> previousSources = new HashMap<>(state.structureSources);
             state.structureLocations = data != null ? normalizeStructureLocations(data) : new StructureLocationData(new ArrayList<>(), new ArrayList<>());
             state.structureSources = rebuildSources(state.structureLocations, previousSources, SOURCE_MANUAL);
+            entry.mapRevision = MAP_REVISION.incrementAndGet();
             markDirty(entry);
         }
     }
@@ -338,6 +350,7 @@ public final class StructureFileStorage {
         synchronized (entry.lock) {
             StateData state = loaded(entry);
             state.connections = connections != null ? new ArrayList<>(connections) : new ArrayList<>();
+            entry.mapRevision = MAP_REVISION.incrementAndGet();
             markDirty(entry);
         }
     }
@@ -348,6 +361,7 @@ public final class StructureFileStorage {
         synchronized (entry.lock) {
             StateData state = loaded(entry);
             mergeConnections(state.connections, connections);
+            entry.mapRevision = MAP_REVISION.incrementAndGet();
             markDirty(entry);
         }
     }
@@ -373,7 +387,9 @@ public final class StructureFileStorage {
         Entry entry = entry(level);
         synchronized (entry.lock) {
             StateData state = loaded(entry);
-            putStructures(state, infos, source);
+            if (putStructures(state, infos, source)) {
+                entry.mapRevision = MAP_REVISION.incrementAndGet();
+            }
             markDirty(entry);
         }
     }
@@ -388,6 +404,7 @@ public final class StructureFileStorage {
                 keepOnlyManualStructures(state);
                 state.scanTiles.clear();
                 state.meta.put("policy_hash", hash);
+                entry.mapRevision = MAP_REVISION.incrementAndGet();
                 markDirty(entry);
             }
         }
@@ -659,13 +676,15 @@ public final class StructureFileStorage {
         return out;
     }
 
-    private static void putStructures(StateData state, List<StructureInfo> infos, int defaultSource) {
+    private static boolean putStructures(
+            StateData state, List<StructureInfo> infos, int defaultSource) {
         StructureLocationData locations = state.structureLocations;
         List<StructureInfo> existingInfos = locations.structureInfos();
         List<BlockPos> existingPositions = locations.structureLocations();
 
         HashMap<Long, Slot> slots = new HashMap<>(Math.max(16, infos.size() * 2));
         LinkedHashSet<Long> appendOrder = new LinkedHashSet<>();
+        boolean sourcesChanged = false;
 
         for (StructureInfo incoming : infos) {
             if (incoming == null || incoming.pos() == null) continue;
@@ -684,21 +703,35 @@ public final class StructureFileStorage {
             if (source == SOURCE_PREDICTED && slot.source != null && slot.source == SOURCE_MANUAL) {
                 if (!incomingKnown || existingKnown) continue;
                 source = SOURCE_MANUAL;
+                if (slot.info != null && (slot.info.hasAnchorY() || slot.info.pos().getY() != 0)) {
+                    incoming = new StructureInfo(
+                            slot.info.pos(), incoming.structureId(), slot.info.hasAnchorY());
+                }
             } else if (!incomingKnown && existingKnown) {
-                if (source == SOURCE_MANUAL) {
+                if (source == SOURCE_MANUAL && incoming.hasAnchorY()) {
+                    incoming = new StructureInfo(incoming.pos(), slot.info.structureId(), true);
+                } else if (source == SOURCE_MANUAL) {
+                    sourcesChanged |= slot.source == null || slot.source != SOURCE_MANUAL;
                     slot.source = SOURCE_MANUAL;
                     state.structureSources.put(key, SOURCE_MANUAL);
+                    continue;
+                } else {
+                    continue;
                 }
-                continue;
             }
 
+            if (incoming.equals(slot.info) && slot.source != null && slot.source == source) {
+                continue;
+            }
             slot.info = incoming;
             slot.source = normalizeSource(source);
             appendOrder.remove(key);
             appendOrder.add(key);
         }
 
-        if (appendOrder.isEmpty()) return;
+        if (appendOrder.isEmpty()) {
+            return sourcesChanged;
+        }
 
         for (long key : appendOrder) {
             final long posKey = key;
@@ -711,6 +744,7 @@ public final class StructureFileStorage {
             existingInfos.add(info);
             existingPositions.add(info.pos());
         }
+        return true;
     }
 
     private static final class Slot {

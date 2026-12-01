@@ -81,6 +81,11 @@ public final class SeedTerrainService {
     return store.hasAnyTile(minX >> 8, minZ >> 8, maxX >> 8, maxZ >> 8);
   }
 
+  /** 返回指定预测源瓦片的会话版本，地图刷新无需解码瓦片。 */
+  public long cachedRevision(int minTileX, int minTileZ, int maxTileX, int maxTileZ) {
+    return store.cachedRevision(minTileX, minTileZ, maxTileX, maxTileZ);
+  }
+
   public long coverageVersion() {
     store.indexExistingTiles();
     return store.coverageVersion();

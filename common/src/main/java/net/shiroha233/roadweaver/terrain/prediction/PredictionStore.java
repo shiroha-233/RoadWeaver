@@ -8,7 +8,6 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -36,7 +35,7 @@ final class PredictionStore implements AutoCloseable {
   private final ExecutorService jobs = Executors.newVirtualThreadPerTaskExecutor();
   private final Map<Long, PredictedTile> memory = new LinkedHashMap<>(32, 0.75f, true);
   private final Map<Long, CompletableFuture<PredictedTile>> pending = new HashMap<>();
-  private final Set<Long> available = ConcurrentHashMap.newKeySet();
+  private final Map<Long, Long> available = new ConcurrentHashMap<>();
   private final AtomicLong coverageVersion = new AtomicLong();
   private boolean indexed;
   private volatile boolean closed;
@@ -90,7 +89,7 @@ final class PredictionStore implements AutoCloseable {
   }
 
   boolean hasTile(int tx, int tz) {
-    return available.contains(key(tx, tz));
+    return available.containsKey(key(tx, tz));
   }
 
   boolean hasMissingTile(int minX, int minZ, int maxX, int maxZ) {
@@ -104,7 +103,7 @@ final class PredictionStore implements AutoCloseable {
 
   boolean hasAnyTile(int minX, int minZ, int maxX, int maxZ) {
     if ((long) (maxX - minX + 1) * (maxZ - minZ + 1) > available.size()) {
-      return available.stream().anyMatch(pos -> {
+      return available.keySet().stream().anyMatch(pos -> {
         int tx = (int) (pos >> 32);
         int tz = (int) (long) pos;
         return tx >= minX && tx <= maxX && tz >= minZ && tz <= maxZ;
@@ -122,6 +121,16 @@ final class PredictionStore implements AutoCloseable {
     return coverageVersion.get();
   }
 
+  synchronized long cachedRevision(int minX, int minZ, int maxX, int maxZ) {
+    long revision = 0;
+    for (int tz = minZ; tz <= maxZ; tz++) {
+      for (int tx = minX; tx <= maxX; tx++) {
+        revision = Math.max(revision, available.getOrDefault(key(tx, tz), 0L));
+      }
+    }
+    return revision;
+  }
+
   synchronized void indexExistingTiles() {
     if (indexed) return;
     checkActive();
@@ -133,7 +142,7 @@ final class PredictionStore implements AutoCloseable {
           try {
             int tx = Integer.parseInt(path.getParent().getFileName().toString());
             int tz = Integer.parseInt(name.substring(0, name.length() - 4));
-            available.add(key(tx, tz));
+            available.putIfAbsent(key(tx, tz), 0L);
           } catch (NumberFormatException ignored) {
             // This file does not follow the prediction tile naming scheme.
           }
@@ -253,8 +262,8 @@ final class PredictionStore implements AutoCloseable {
     } catch (IOException failure) {
       throw new UncheckedIOException(failure);
     }
-    if (available.add(key(tx, tz))) {
-      coverageVersion.incrementAndGet();
+    synchronized (this) {
+      available.put(key(tx, tz), coverageVersion.incrementAndGet());
     }
     return result;
   }

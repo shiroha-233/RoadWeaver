@@ -9,7 +9,6 @@ import net.shiroha233.roadweaver.core.model.StructureConnection;
 import net.shiroha233.roadweaver.progress.InitialGenerationProgressSnapshot;
 import net.shiroha233.roadweaver.progress.InitialGenerationProgressTracker;
 import net.shiroha233.roadweaver.progress.InitialGenerationStage;
-import net.shiroha233.roadweaver.map.MapPatchService;
 import net.shiroha233.roadweaver.worldgen.road.RoadPositionQuery;
 import net.shiroha233.roadweaver.persistence.WorldDataProvider;
 import net.shiroha233.roadweaver.persistence.sharded.RoadShardStorage;
@@ -203,10 +202,6 @@ public final class InitialGenManager {
         });
         if (updated != null) {
             for (StructureConnection changedConnection : updated) {
-                MapPatchService.publishConnection(level, changedConnection);
-                if (changedConnection.status() == ConnectionStatus.COMPLETED) {
-                    MapPatchService.publishRoadForConnectionAsync(level, changedConnection);
-                }
             }
         }
     }

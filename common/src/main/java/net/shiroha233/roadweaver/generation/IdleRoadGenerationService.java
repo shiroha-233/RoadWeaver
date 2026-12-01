@@ -8,7 +8,6 @@ import net.shiroha233.roadweaver.config.ConfigService;
 import net.shiroha233.roadweaver.config.ModConfig;
 import net.shiroha233.roadweaver.core.model.ConnectionStatus;
 import net.shiroha233.roadweaver.core.model.StructureConnection;
-import net.shiroha233.roadweaver.map.MapPatchService;
 import net.shiroha233.roadweaver.persistence.WorldDataProvider;
 import net.shiroha233.roadweaver.core.model.PlannedPathKey;
 import net.shiroha233.roadweaver.planning.RoadPlanningService;
@@ -376,10 +375,6 @@ public final class IdleRoadGenerationService {
         StructureConnection updated = ConnectionListUpdater.transition(level, conn, to, allowedFrom);
         if (updated == null) return false;
 
-        MapPatchService.publishConnection(level, updated);
-        if (to == ConnectionStatus.COMPLETED) {
-            MapPatchService.publishRoadForConnectionAsync(level, updated);
-        }
         return true;
     }
 

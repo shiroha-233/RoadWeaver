@@ -15,6 +15,7 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import net.shiroha233.roadweaver.config.structure.StructureDiscoveryService;
 import net.shiroha233.roadweaver.generation.IdleRoadGenerationService;
 import net.shiroha233.roadweaver.generation.InitialGenManager;
+import net.shiroha233.roadweaver.map.atlas.AtlasWorld;
 import net.shiroha233.roadweaver.generation.RoadGenerationService;
 import net.shiroha233.roadweaver.lifecycle.CacheManager;
 import net.shiroha233.roadweaver.planning.RoadPlanningService;
@@ -60,6 +61,7 @@ public final class ServerPlanningHooks {
       return;
     }
 
+    AtlasWorld.start(overworld);
     StructureDiscoveryService.discoverFromLevel(overworld);
     RoadPlanningService.resumePending(overworld);
     RoadGenerationService.onServerStarted();
@@ -94,11 +96,13 @@ public final class ServerPlanningHooks {
     if (overworld != null) {
       IdleRoadGenerationService.tick(overworld);
       RoadGenerationService.tick(overworld);
+      AtlasWorld.tick(overworld);
       SignTextService.tick(overworld);
     }
   }
 
   private static void onServerStopping(ServerStoppingEvent event) {
+    AtlasWorld.close(event.getServer().overworld());
     ThreadPoolManager.onServerStopping();
     RoadGenerationService.onServerStopping();
     RoadPlanningService.resetAll();

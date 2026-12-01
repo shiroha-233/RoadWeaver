@@ -14,10 +14,7 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.shiroha233.roadweaver.RoadWeaver;
 import net.shiroha233.roadweaver.client.map.ClientMapAccessGuard;
 import net.shiroha233.roadweaver.client.debug.RawPathDebugOverlay;
-import net.shiroha233.roadweaver.client.map.screen.RoadMapScreen;
-import net.shiroha233.roadweaver.client.map.cache.ClientMapNotes;
-import net.shiroha233.roadweaver.client.map.cache.MapSnapshotCache;
-import net.shiroha233.roadweaver.client.map.tile.ClientMapTileTextureCache;
+import net.shiroha233.roadweaver.client.atlas.AtlasScreen;
 
 @EventBusSubscriber(modid = RoadWeaver.MOD_ID, value = Dist.CLIENT)
 public class ClientInit {
@@ -48,12 +45,12 @@ public class ClientInit {
                 while (DEBUG_RAW_PATHS.consumeClick()) RawPathDebugOverlay.toggle(mc);
             }
             RawPathDebugOverlay.tick(mc);
-            if (mc.gui.screen() instanceof RoadMapScreen) return;
+            if (mc.gui.screen() instanceof AtlasScreen) return;
             while (OPEN_MAP.consumeClick()) {
                 if (!ClientMapAccessGuard.canOpen(mc)) {
                     continue;
                 }
-                mc.gui.setScreen(new RoadMapScreen());
+                mc.gui.setScreen(new AtlasScreen());
             }
         }
 
@@ -61,17 +58,12 @@ public class ClientInit {
         public static void onPlayerLoggedIn(ClientPlayerNetworkEvent.LoggingIn event) {
             RawPathDebugOverlay.reset();
             ClientMapAccessGuard.reset();
-            MapSnapshotCache.clearNow();
-            ClientMapNotes.onWorldJoin();
         }
 
         @SubscribeEvent
         public static void onPlayerLoggedOut(ClientPlayerNetworkEvent.LoggingOut event) {
             RawPathDebugOverlay.reset();
             ClientMapAccessGuard.reset();
-            MapSnapshotCache.clearNow();
-            ClientMapNotes.onWorldLeave();
-            ClientMapTileTextureCache.clear(Minecraft.getInstance());
         }
 
         @SubscribeEvent
