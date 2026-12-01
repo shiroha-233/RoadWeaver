@@ -11,6 +11,16 @@ public final class AtlasCamera {
   double y;
   double z;
   double scale = 4.0;
+  private double targetScale = 4.0;
+  private double zoomAnchorX;
+  private double zoomAnchorZ;
+  private double zoomAnchorScreenX;
+  private double zoomAnchorScreenY;
+  private double zoomAnchorPlane;
+  private int zoomAnchorWidth;
+  private int zoomAnchorHeight;
+  private long lastZoomUpdateNanos;
+  private boolean zooming;
   double yaw = Math.PI / 4;
   double pitch = Math.toRadians(40);
   boolean overhead;
@@ -42,6 +52,7 @@ public final class AtlasCamera {
   }
 
   void pan(double dx, double dy) {
+    cancelZoom();
     double right = dx / scale;
     double forward = dy / (scale * Math.sin(tilt()));
     x -= right * Math.cos(angle()) + forward * Math.sin(angle());
@@ -50,6 +61,7 @@ public final class AtlasCamera {
   }
 
   void zoom(double amount, double sx, double sy, double plane, int w, int h) {
+    cancelZoom();
     double beforeX = worldX(sx, sy, plane, w, h);
     double beforeZ = worldZ(sx, sy, plane, w, h);
     scale = Math.clamp(scale * Math.pow(1.24, amount), minimumScale(w, h), 26.0);
@@ -58,8 +70,48 @@ public final class AtlasCamera {
     clamp();
   }
 
+  void zoomSmooth(double amount, double sx, double sy, double plane, int w, int h) {
+    zoomAnchorX = worldX(sx, sy, plane, w, h);
+    zoomAnchorZ = worldZ(sx, sy, plane, w, h);
+    zoomAnchorScreenX = sx;
+    zoomAnchorScreenY = sy;
+    zoomAnchorPlane = plane;
+    zoomAnchorWidth = w;
+    zoomAnchorHeight = h;
+    targetScale = Math.clamp(targetScale * Math.pow(1.24, amount), minimumScale(w, h), 26.0);
+    lastZoomUpdateNanos = System.nanoTime();
+    zooming = Math.abs(targetScale - scale) > 1.0e-5;
+  }
+
+  void advanceZoom(long nowNanos) {
+    if (!zooming) {
+      return;
+    }
+    double elapsedSeconds = Math.max(0, nowNanos - lastZoomUpdateNanos) / 1_000_000_000.0;
+    lastZoomUpdateNanos = nowNanos;
+    double blend = 1 - Math.exp(-elapsedSeconds / 0.14);
+    double scaleRatio = Math.log(targetScale / scale);
+    if (Math.abs(scaleRatio) < 0.002) {
+      scale = targetScale;
+      zooming = false;
+    } else {
+      scale *= Math.exp(scaleRatio * blend);
+    }
+    x += zoomAnchorX - worldX(zoomAnchorScreenX, zoomAnchorScreenY, zoomAnchorPlane,
+        zoomAnchorWidth, zoomAnchorHeight);
+    z += zoomAnchorZ - worldZ(zoomAnchorScreenX, zoomAnchorScreenY, zoomAnchorPlane,
+        zoomAnchorWidth, zoomAnchorHeight);
+    clamp();
+  }
+
+  void cancelZoom() {
+    targetScale = scale;
+    zooming = false;
+  }
+
   void resize(int w, int h) {
     scale = Math.max(scale, minimumScale(w, h));
+    targetScale = Math.max(targetScale, minimumScale(w, h));
   }
 
   private static double minimumScale(int w, int h) {
