@@ -9,6 +9,7 @@ import net.shiroha233.roadweaver.core.model.PlannedPathKey;
 import net.shiroha233.roadweaver.core.model.StructureConnection;
 import net.shiroha233.roadweaver.core.model.StructureInfo;
 import net.shiroha233.roadweaver.core.model.StructureLocationData;
+import net.shiroha233.roadweaver.planning.RegionPlan;
 import net.shiroha233.roadweaver.util.FileStorageIO;
 import net.shiroha233.roadweaver.util.FileStoragePathResolver;
 import org.slf4j.Logger;
@@ -57,6 +58,8 @@ public final class StructureFileStorage {
         List<StructureConnection> connections = new ArrayList<>();
         Set<Long> plannedTileKeys = new HashSet<>();
         Map<Long, Long> plannedTileCenters = new HashMap<>();
+        Map<String, RegionPlan> pendingRegions = new HashMap<>();
+        Map<String, Map<Long, Long>> seedPlanningCenters = new HashMap<>();
         Map<Long, Integer> structureSources = new HashMap<>();
         Map<String, String> meta = new HashMap<>();
         Map<Long, Long> scanTiles = new HashMap<>();
@@ -65,6 +68,7 @@ public final class StructureFileStorage {
     private static final class Entry {
         final Path path;
         final Object lock = new Object();
+        final Object writer = new Object();
         StateData data;
         long version;
         long flushed;
@@ -119,6 +123,56 @@ public final class StructureFileStorage {
         Entry entry = entry(level);
         synchronized (entry.lock) {
             return new ArrayList<>(loaded(entry).connections);
+        }
+    }
+
+    public static Map<String, RegionPlan> pendingRegions(ServerLevel level) {
+        Entry entry = entry(level);
+        synchronized (entry.lock) {
+            return Map.copyOf(loaded(entry).pendingRegions);
+        }
+    }
+
+    public static void saveRegion(ServerLevel level, String id, RegionPlan plan) {
+        Entry entry = entry(level);
+        synchronized (entry.lock) {
+            if (plan == null) {
+                loaded(entry).pendingRegions.remove(id);
+            } else {
+                loaded(entry).pendingRegions.put(id, plan);
+            }
+            markDirty(entry);
+        }
+    }
+
+    public static void finishSeedRegion(ServerLevel level, String id, RegionPlan.SeedAnchor anchor,
+                                        int maxCenters) {
+        Entry entry = entry(level);
+        synchronized (entry.lock) {
+            StateData state = loaded(entry);
+            state.pendingRegions.remove(id);
+            var centers = state.seedPlanningCenters.computeIfAbsent(anchor.scope(), ignored -> new HashMap<>());
+            while (centers.size() >= maxCenters && !centers.containsKey(anchor.tile())) {
+                centers.remove(centers.keySet().iterator().next());
+            }
+            centers.put(anchor.tile(), anchor.center());
+            markDirty(entry);
+        }
+    }
+
+    public static Long getSeedPlanningCenter(ServerLevel level, String scope, long tile) {
+        Entry entry = entry(level);
+        synchronized (entry.lock) {
+            var centers = loaded(entry).seedPlanningCenters.get(scope);
+            return centers == null ? null : centers.get(tile);
+        }
+    }
+
+    public static Map<Long, Long> getSeedPlanningCenters(ServerLevel level, String scope) {
+        Entry entry = entry(level);
+        synchronized (entry.lock) {
+            var centers = loaded(entry).seedPlanningCenters.get(scope);
+            return centers == null ? Map.of() : Map.copyOf(centers);
         }
     }
 
@@ -392,9 +446,12 @@ public final class StructureFileStorage {
     }
 
     private static void flushEntry(Entry entry) {
-        Snapshot pending = snapshotIfDirty(entry);
-        if (pending == null) return;
-        writeSnapshot(pending, entry);
+        synchronized (entry.writer) {
+            Snapshot pending = snapshotIfDirty(entry);
+            if (pending != null) {
+                writeSnapshot(pending, entry);
+            }
+        }
     }
 
     private record Snapshot(StateData data, long version) {}
@@ -425,6 +482,9 @@ public final class StructureFileStorage {
                 new ArrayList<>(locations.structureLocations()),
                 new ArrayList<>(locations.structureInfos()));
         copy.connections = new ArrayList<>(data.connections);
+        copy.pendingRegions = new HashMap<>(data.pendingRegions);
+        data.seedPlanningCenters.forEach((scope, centers) ->
+                copy.seedPlanningCenters.put(scope, new HashMap<>(centers)));
         copy.plannedTileKeys = new HashSet<>(data.plannedTileKeys);
         copy.plannedTileCenters = new HashMap<>(data.plannedTileCenters);
         copy.structureSources = new HashMap<>(data.structureSources);
@@ -552,6 +612,8 @@ public final class StructureFileStorage {
             state.structureLocations = normalizeStructureLocations(state.structureLocations);
         }
         if (state.connections == null) state.connections = new ArrayList<>();
+        if (state.pendingRegions == null) state.pendingRegions = new HashMap<>();
+        if (state.seedPlanningCenters == null) state.seedPlanningCenters = new HashMap<>();
         if (state.plannedTileKeys == null) state.plannedTileKeys = new HashSet<>();
         if (state.plannedTileCenters == null) state.plannedTileCenters = new HashMap<>();
         if (state.structureSources == null) state.structureSources = new HashMap<>();

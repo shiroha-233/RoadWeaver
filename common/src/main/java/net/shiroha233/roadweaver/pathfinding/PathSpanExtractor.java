@@ -47,14 +47,14 @@ public final class PathSpanExtractor {
             centers.add(seg.middlePos());
         }
 
-        AccurateHeightSampler accurate = cache.getAccurateSampler(level);
         List<BlockPos> missing = new ArrayList<>();
         for (BlockPos center : centers) {
-            if (terrain == null || !terrain.hasAccurateSample(center.getX(), center.getZ())) {
+            if (terrain == null || !terrain.suppliesSurface(center.getX(), center.getZ())) {
                 missing.add(center);
             }
         }
-        Map<Long, AccurateHeightSample> samples = accurate.samplePositions(missing);
+        AccurateHeightSampler accurate = missing.isEmpty() ? null : cache.getAccurateSampler(level);
+        Map<Long, AccurateHeightSample> samples = missing.isEmpty() ? Map.of() : accurate.samplePositions(missing);
         collectBridgeSpans(spans, centers, level, cache, terrain, accurate, samples, bridgeMinWaterDepth);
         collectTunnelSpans(spans, centers);
         return spans;
@@ -98,7 +98,7 @@ public final class PathSpanExtractor {
                                          Map<Long, AccurateHeightSample> samples,
                                          BlockPos pos,
                                          int minWaterDepth) {
-        if (terrain != null && terrain.hasAccurateSample(pos.getX(), pos.getZ())) {
+        if (terrain != null && terrain.suppliesSurface(pos.getX(), pos.getZ())) {
             return terrain.isBridgeWater(pos.getX(), pos.getZ(), minWaterDepth);
         }
         int sea = level.getSeaLevel();

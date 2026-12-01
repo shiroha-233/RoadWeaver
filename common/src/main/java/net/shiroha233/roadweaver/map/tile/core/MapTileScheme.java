@@ -8,6 +8,7 @@ public final class MapTileScheme {
 
     public static final int TILE_SIZE_PX = 256;
     public static final int BASE_BLOCKS_PER_PIXEL = 4;
+    public static final int PREDICTION_MIN_ZOOM = -2;
     public static final int MIN_ZOOM = 0;
     public static final int MAX_ZOOM = 6;
 
@@ -19,7 +20,7 @@ public final class MapTileScheme {
 
     public static int blocksPerPixel(int zoom) {
         validateZoom(zoom);
-        return BASE_BLOCKS_PER_PIXEL << zoom;
+        return 1 << (zoom - PREDICTION_MIN_ZOOM);
     }
 
     public static int blocksPerTile(int zoom) {
@@ -88,18 +89,22 @@ public final class MapTileScheme {
      * 即不超过当前分辨率的最粗级别（避免加载过多精细瓦片）。
      */
     public static int zoomForBlocksPerPixel(double blocksPerPixel) {
+        return zoomForBlocksPerPixel(blocksPerPixel, MIN_ZOOM);
+    }
+
+    public static int zoomForBlocksPerPixel(double blocksPerPixel, int minZoom) {
         double tolerance = 1.5;
-        for (int zoom = MAX_ZOOM; zoom >= MIN_ZOOM; zoom--) {
-            int schemeBpp = BASE_BLOCKS_PER_PIXEL << zoom;
+        for (int zoom = MAX_ZOOM; zoom >= minZoom; zoom--) {
+            int schemeBpp = blocksPerPixel(zoom);
             if (schemeBpp <= blocksPerPixel * tolerance) {
                 return zoom;
             }
         }
-        return MIN_ZOOM;
+        return minZoom;
     }
 
     private static void validateZoom(int zoom) {
-        if (zoom < MIN_ZOOM || zoom > MAX_ZOOM) {
+        if (zoom < PREDICTION_MIN_ZOOM || zoom > MAX_ZOOM) {
             throw new IllegalArgumentException("zoom out of range: " + zoom);
         }
     }

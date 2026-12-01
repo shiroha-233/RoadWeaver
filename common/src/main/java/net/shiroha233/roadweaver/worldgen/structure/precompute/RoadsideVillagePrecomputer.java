@@ -18,6 +18,7 @@ import net.shiroha233.roadweaver.core.model.SpanType;
 import net.shiroha233.roadweaver.terrain.AccurateHeightSampler;
 import net.shiroha233.roadweaver.terrain.TerrainSamplingCache;
 import net.shiroha233.roadweaver.terrain.api.PathTerrainField;
+import net.shiroha233.roadweaver.terrain.prediction.PredictedTerrainField;
 import net.shiroha233.roadweaver.worldgen.structure.data.BiomeCategory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -83,7 +84,8 @@ public final class RoadsideVillagePrecomputer {
             }
 
             BlockPos center = segments.get(candidate.centerIndex()).middlePos();
-            Holder<Biome> biome = cache.getBiome(level, center.getX(), center.getZ());
+            Holder<Biome> biome = terrain instanceof PredictedTerrainField
+                    ? terrain.biome(center.getX(), center.getZ()) : cache.getBiome(level, center.getX(), center.getZ());
             Identifier style = styleForBiome(BiomeCategory.fromBiome(biome));
             int minClusterSlots = minClusterSlots(villageCfg);
             int nodeCount = Math.max(randomNodeCount(villageCfg, random), minClusterSlots);
@@ -392,7 +394,9 @@ public final class RoadsideVillagePrecomputer {
                 continue;
             }
 
-            int anchorY = cache.getAccurateSampler(level).surfaceHeight(probe.anchorX(), probe.anchorZ());
+            int anchorY = terrain instanceof PredictedTerrainField
+                    ? terrain.height(probe.anchorX(), probe.anchorZ())
+                    : cache.getAccurateSampler(level).surfaceHeight(probe.anchorX(), probe.anchorZ());
             BlockPos anchor = new BlockPos(probe.anchorX(), anchorY, probe.anchorZ());
             BoundingBox footprint = slotBounds(anchor, footprintRadius);
             if (intersectsAny(footprint, occupied, 1)) {
@@ -548,7 +552,7 @@ public final class RoadsideVillagePrecomputer {
                                                PathTerrainField terrain,
                                                int x,
                                                int z) {
-        if (terrain != null && terrain.contains(x, z)) {
+        if (terrain instanceof PredictedTerrainField || terrain != null && terrain.contains(x, z)) {
             return new TerrainSample(terrain.height(x, z), terrain.isColumnWater(x, z));
         }
 
@@ -562,6 +566,9 @@ public final class RoadsideVillagePrecomputer {
     }
 
     private static int footprintSampleStep(PathTerrainField terrain, int radius) {
+        if (terrain instanceof PredictedTerrainField) {
+            return 1;
+        }
         int terrainStep = terrain != null ? Math.max(1, terrain.step()) : 4;
         int footprintStep = Math.max(2, radius / 2);
         return Math.max(2, Math.min(Math.min(terrainStep, 6), footprintStep));

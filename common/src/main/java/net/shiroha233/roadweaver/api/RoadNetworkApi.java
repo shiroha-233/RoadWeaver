@@ -1,6 +1,8 @@
 package net.shiroha233.roadweaver.api;
 
 import net.minecraft.core.BlockPos;
+import net.shiroha233.roadweaver.config.ConfigService;
+import net.shiroha233.roadweaver.config.RoadTaskSettings;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.shiroha233.roadweaver.core.model.ConnectionStatus;
@@ -105,11 +107,12 @@ public final class RoadNetworkApi {
                 StructureFileStorage.SOURCE_MANUAL
         );
 
+        RoadTaskSettings settings = RoadTaskSettings.capture(ConfigService.get());
         StructureConnection created = ConnectionListUpdater.update(level, all -> {
             for (StructureConnection c : all) {
                 if (sameEdge(c, from, to)) return Optional.empty();
             }
-            StructureConnection connection = new StructureConnection(from, to, ConnectionStatus.PLANNED);
+            StructureConnection connection = new StructureConnection(from, to, ConnectionStatus.PLANNED, settings);
             all.add(connection);
             return Optional.of(connection);
         });

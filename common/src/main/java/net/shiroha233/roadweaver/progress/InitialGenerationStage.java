@@ -5,6 +5,8 @@ package net.shiroha233.roadweaver.progress;
  */
 public enum InitialGenerationStage {
     PLANNING(0, 15, "gui.roadweaver.initgen.stage.planning"),
+    SEED_SAMPLING(15, 30, "gui.roadweaver.initgen.stage.seed_sampling"),
+    SEED_PATHING(45, 15, "gui.roadweaver.initgen.stage.seed_pathing"),
     EXACT_SAMPLING(15, 30, "gui.roadweaver.initgen.stage.exact_sampling"),
     EXACT_PATHING(45, 15, "gui.roadweaver.initgen.stage.exact_pathing"),
     COARSE_SAMPLING(15, 30, "gui.roadweaver.initgen.stage.coarse_sampling"),

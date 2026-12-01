@@ -43,6 +43,7 @@ public class ConfigScreenFactoryImpl {
         buildStructurePredictionCategory(builder, eb, conf, defaultConf);
         
         buildPlanningCategory(builder, eb, conf, defaultConf);
+        buildPredictionCategory(builder, eb, conf, defaultConf);
         
         
         buildRoadGenerationCategory(builder, eb, conf, defaultConf);
@@ -103,8 +104,26 @@ public class ConfigScreenFactoryImpl {
 
     private static void buildPlanningCategory(ConfigBuilder builder, ConfigEntryBuilder eb, ModConfig conf, ModConfig defaultConf) {
         ConfigCategory category = builder.getOrCreateCategory(Component.translatable("config.roadweaver.category.road_planning"));
-        PlanningConfig cfg = conf.planning();
-        PlanningConfig def = defaultConf.planning();
+        addPlanningEntries(category, eb, conf.planning(), defaultConf.planning());
+    }
+
+    private static void buildPredictionCategory(ConfigBuilder builder, ConfigEntryBuilder eb,
+                                                ModConfig conf, ModConfig defaults) {
+        var category = builder.getOrCreateCategory(
+                Component.translatable("config.roadweaver.category.seed_prediction"));
+        var cfg = conf.experimental();
+        var def = defaults.experimental();
+        category.addEntry(eb.startBooleanToggle(
+                        Component.translatable("config.roadweaver.seed_prediction.enabled"), cfg.enabled())
+                .setDefaultValue(def.enabled())
+                .setTooltip(Component.translatable("config.roadweaver.seed_prediction.enabled.tooltip"))
+                .setSaveConsumer(cfg::setEnabled).build());
+        addPlanningEntries(category, eb, cfg.planning(), def.planning());
+        addPathfindingEntries(category, eb, cfg.pathfinding(), def.pathfinding(), true);
+    }
+
+    private static void addPlanningEntries(ConfigCategory category, ConfigEntryBuilder eb,
+                                           PlanningConfig cfg, PlanningConfig def) {
 
         category.addEntry(eb
                 .startIntField(Component.translatable("config.roadweaver.initial_plan_radius_chunks"), cfg.initialPlanRadiusChunks())
@@ -472,11 +491,13 @@ public class ConfigScreenFactoryImpl {
         PlanningConfig planningDef = defaultConf.planning();
 
         category.addEntry(eb
-                .startEnumSelector(Component.translatable("config.roadweaver.terrain_sampling_mode"),
-                        TerrainSamplingMode.class, planning.terrainSamplingMode())
+                .startSelector(Component.translatable("config.roadweaver.terrain_sampling_mode"),
+                        new TerrainSamplingMode[]{TerrainSamplingMode.LEGACY_DIRECT,
+                                TerrainSamplingMode.COARSE_CORRIDOR, TerrainSamplingMode.FULL_REGION},
+                        planning.terrainSamplingMode())
                 .setDefaultValue(planningDef.terrainSamplingMode())
                 .setTooltip(Component.translatable("config.roadweaver.terrain_sampling_mode.tooltip"))
-                .setEnumNameProvider(v -> Component.translatable("config.roadweaver.terrain_sampling_mode.option." + v.name().toLowerCase(Locale.ROOT)))
+                .setNameProvider(v -> Component.translatable("config.roadweaver.terrain_sampling_mode.option." + v.name().toLowerCase(Locale.ROOT)))
                 .setSaveConsumer(planning::setTerrainSamplingMode)
                 .build());
 
@@ -573,8 +594,12 @@ public class ConfigScreenFactoryImpl {
 
     private static void buildPathfindingCostsCategory(ConfigBuilder builder, ConfigEntryBuilder eb, ModConfig conf, ModConfig defaultConf) {
         ConfigCategory category = builder.getOrCreateCategory(Component.translatable("config.roadweaver.category.pathfinding_costs"));
-        PathfindingCostConfig cfg = conf.pathfindingCost();
-        PathfindingCostConfig def = defaultConf.pathfindingCost();
+        addPathfindingEntries(category, eb, conf.pathfindingCost(), defaultConf.pathfindingCost(), false);
+    }
+
+    private static void addPathfindingEntries(ConfigCategory category, ConfigEntryBuilder eb,
+                                              PathfindingCostConfig cfg, PathfindingCostConfig def,
+                                              boolean prediction) {
 
         category.addEntry(eb
                 .startEnumSelector(Component.translatable("config.roadweaver.pathfinding_algorithm"),
@@ -588,8 +613,9 @@ public class ConfigScreenFactoryImpl {
         category.addEntry(eb
                 .startIntField(Component.translatable("config.roadweaver.a_star_step"), cfg.aStarStep())
                 .setDefaultValue(def.aStarStep())
-                .setTooltip(Component.translatable("config.roadweaver.a_star_step.tooltip"))
-                .setMin(4).setMax(128)
+                .setTooltip(Component.translatable(prediction
+                        ? "config.roadweaver.seed_prediction.step.tooltip" : "config.roadweaver.a_star_step.tooltip"))
+                .setMin(prediction ? 1 : 4).setMax(128)
                 .setSaveConsumer(cfg::setAStarStep)
                 .build());
 

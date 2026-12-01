@@ -4,6 +4,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.shiroha233.roadweaver.config.ConfigService;
 import net.shiroha233.roadweaver.config.sub.TerrainSamplingMode;
 
+import java.util.EnumMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -13,12 +14,23 @@ import java.util.Objects;
  */
 public final class TerrainSamplingSessions {
     private static final Object LOCK = new Object();
-    private static final Map<Object, TerrainSamplingSession> SESSIONS = new IdentityHashMap<>();
+    private static final Map<Object, EnumMap<TerrainSamplingMode, TerrainSamplingSession>> SESSIONS = new IdentityHashMap<>();
 
     private TerrainSamplingSessions() {}
 
     public static TerrainSamplingSession forLevel(ServerLevel level) {
         return forKey(Objects.requireNonNull(level, "level"), configuredModeFromConfig());
+    }
+
+    public static TerrainSamplingSession forMode(ServerLevel level, TerrainSamplingMode mode) {
+        return forKey(level, mode);
+    }
+
+    public static TerrainSamplingSessionSnapshot activeSnapshot(ServerLevel level) {
+        if (ConfigService.get().experimental().enabled()) {
+            return forMode(level, TerrainSamplingMode.SEED_PREDICTION).snapshot();
+        }
+        return forLevel(level).snapshot();
     }
 
     public static void clear(ServerLevel level) {
@@ -38,7 +50,8 @@ public final class TerrainSamplingSessions {
         Objects.requireNonNull(key, "key");
         TerrainSamplingMode safeMode = Objects.requireNonNullElse(configuredMode, TerrainSamplingMode.LEGACY_DIRECT);
         synchronized (LOCK) {
-            return SESSIONS.computeIfAbsent(key, ignored -> new TerrainSamplingSession(safeMode));
+            return SESSIONS.computeIfAbsent(key, ignored -> new EnumMap<>(TerrainSamplingMode.class))
+                    .computeIfAbsent(safeMode, TerrainSamplingSession::new);
         }
     }
 

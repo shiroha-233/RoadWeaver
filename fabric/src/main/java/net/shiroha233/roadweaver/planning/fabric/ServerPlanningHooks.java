@@ -38,6 +38,7 @@ public final class ServerPlanningHooks {
           if (level == null) return;
 
           StructureDiscoveryService.discoverFromLevel(level);
+          RoadPlanningService.resumePending(level);
 
           boolean dedicated = server.isDedicatedServer();
           if (dedicated) {

@@ -91,7 +91,9 @@ public final class MapStatusRenderer {
                 line(font, modes, MapTheme.PANEL_TEXT, maxTextWidth),
                 line(font, runtime, MapTheme.PANEL_MUTED, maxTextWidth),
                 line(font, Component.translatable(
-                        "gui.roadweaver.map.sampling_fallback", session.fallbackReason()),
+                        session.configuredMode() == TerrainSamplingMode.SEED_PREDICTION
+                                ? "gui.roadweaver.seed_prediction.failure"
+                                : "gui.roadweaver.map.sampling_fallback", session.fallbackReason()),
                         MapTheme.COLOR_FAILED, maxTextWidth)
         };
     }

@@ -33,7 +33,9 @@ public final class PlanningConfig implements SubConfig {
         }
         dynamicPlanStrideChunks = Math.min(RoadConstants.PLAN_TILE_MAX, dynamicPlanStrideChunks);
         if (planningAlgorithm == null) planningAlgorithm = PlanningAlgorithm.RNG;
-        if (terrainSamplingMode == null) terrainSamplingMode = TerrainSamplingMode.COARSE_CORRIDOR;
+        if (terrainSamplingMode == null || terrainSamplingMode == TerrainSamplingMode.SEED_PREDICTION) {
+            terrainSamplingMode = TerrainSamplingMode.COARSE_CORRIDOR;
+        }
     }
 
     @Override

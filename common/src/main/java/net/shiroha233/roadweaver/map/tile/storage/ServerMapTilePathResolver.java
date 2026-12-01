@@ -4,6 +4,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.shiroha233.roadweaver.map.tile.core.MapTileCoord;
 import net.shiroha233.roadweaver.map.tile.core.MapTileLayer;
+import net.shiroha233.roadweaver.terrain.prediction.SeedTerrainService;
 import net.shiroha233.roadweaver.util.WorldRootPaths;
 
 import java.nio.file.Path;
@@ -29,7 +30,9 @@ public final class ServerMapTilePathResolver {
     }
 
     public static Path layerRoot(ServerLevel level, MapTileLayer layer) {
-        return layerRoot(dimensionRoot(level), layer);
+        Path base = layerRoot(dimensionRoot(level), layer);
+        return layer == MapTileLayer.TERRAIN_PREDICTED
+                ? base.resolve(SeedTerrainService.fingerprintFor(level).namespace()) : base;
     }
 
     public static Path layerRoot(Path dimensionRoot, MapTileLayer layer) {
@@ -37,7 +40,7 @@ public final class ServerMapTilePathResolver {
     }
 
     public static Path tilePath(ServerLevel level, MapTileLayer layer, MapTileCoord coord) {
-        return tilePath(dimensionRoot(level), layer, coord);
+        return tilePath(layerRoot(level, layer), coord);
     }
 
     public static Path tilePath(Path dimensionRoot, MapTileLayer layer, MapTileCoord coord) {

@@ -195,7 +195,7 @@ public final class InitialGenManager {
                 if (ok == null || (original.status() != ConnectionStatus.PLANNED
                         && original.status() != ConnectionStatus.GENERATING)) continue;
                 ConnectionStatus newStatus = ok ? ConnectionStatus.COMPLETED : ConnectionStatus.FAILED;
-                StructureConnection changedConnection = new StructureConnection(original.from(), original.to(), newStatus);
+                StructureConnection changedConnection = original.withStatus(newStatus);
                 all.set(i, changedConnection);
                 changedConnections.add(changedConnection);
             }

@@ -20,6 +20,7 @@ import net.shiroha233.roadweaver.core.model.RoadSpan;
 import net.shiroha233.roadweaver.core.model.SpanType;
 import net.shiroha233.roadweaver.terrain.TerrainSamplingCache;
 import net.shiroha233.roadweaver.terrain.api.PathTerrainField;
+import net.shiroha233.roadweaver.terrain.prediction.PredictedTerrainField;
 import net.shiroha233.roadweaver.terrain.accurate.AccurateTerrainRegion;
 import net.shiroha233.roadweaver.worldgen.structure.data.BiomeCategory;
 import net.shiroha233.roadweaver.worldgen.structure.data.StructureScale;
@@ -110,7 +111,8 @@ public final class RoadsideStructurePrecomputer {
             dirX /= len;
             dirZ /= len;
             
-            Holder<Biome> biomeHolder = cache.getBiome(level, middle.getX(), middle.getZ());
+            Holder<Biome> biomeHolder = terrain instanceof PredictedTerrainField
+                    ? terrain.biome(middle.getX(), middle.getZ()) : cache.getBiome(level, middle.getX(), middle.getZ());
             BiomeCategory category = BiomeCategory.fromBiome(biomeHolder);
             
             RoadsideStructureEntry entry = selectStructure(allStructures, category, roadLength, random);
@@ -304,6 +306,10 @@ public final class RoadsideStructurePrecomputer {
                                  PathTerrainField terrain,
                                  Heightmap.Types heightmap,
                                  boolean useBaseHeight) {
+        if (terrain instanceof PredictedTerrainField) {
+            return heightmap == Heightmap.Types.OCEAN_FLOOR || heightmap == Heightmap.Types.OCEAN_FLOOR_WG
+                    ? terrain.oceanFloor(x, z) : terrain.height(x, z);
+        }
         if (!useBaseHeight) {
             return hasAlignedTerrainSample(terrain, x, z) ? terrain.height(x, z) : cache.height(level, x, z);
         }
@@ -313,7 +319,7 @@ public final class RoadsideStructurePrecomputer {
     }
 
     static boolean hasAlignedTerrainSample(PathTerrainField terrain, int x, int z) {
-        return terrain instanceof AccurateTerrainRegion region && region.bounds().containsSample(x, z);
+        return terrain instanceof PredictedTerrainField || terrain instanceof AccurateTerrainRegion region && region.bounds().containsSample(x, z);
     }
     
     private static Rotation calculateRotation(double dirX, double dirZ, boolean leftSide, boolean faceRoad) {

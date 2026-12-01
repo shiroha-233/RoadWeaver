@@ -8,7 +8,6 @@ import net.shiroha233.roadweaver.progress.InitialGenerationProgressTracker;
 import net.shiroha233.roadweaver.progress.InitialGenerationStage;
 import net.shiroha233.roadweaver.terrain.TerrainSamplingCache;
 import net.shiroha233.roadweaver.terrain.AccurateHeightSampler;
-import net.shiroha233.roadweaver.map.tile.writer.CoarseTerrainPngWriter;
 import net.shiroha233.roadweaver.terrain.coarse.CoarseTerrainRegion;
 import net.shiroha233.roadweaver.terrain.coarse.CoarseTerrainRegionSampler;
 
@@ -38,7 +37,6 @@ final class CoarseCorridorPlanningAdapter implements RoadTerrainPlanningPort {
             terrain = CoarseTerrainRegionSampler.sample(
                     request.level(), bounds.minX(), bounds.minZ(), bounds.maxX(), bounds.maxZ(), step,
                     InitialGenerationCoarseSamplingProgress.INSTANCE);
-            writeMapTiles(request, terrain);
             terrain.preparePathfinding();
 
             InitialGenerationProgressTracker.enterStage(
@@ -124,10 +122,4 @@ final class CoarseCorridorPlanningAdapter implements RoadTerrainPlanningPort {
         }
     }
 
-    private static void writeMapTiles(Request request, CoarseTerrainRegion terrain) {
-        try {
-            CoarseTerrainPngWriter.writeTerrainTiles(request.level(), terrain);
-        } catch (RuntimeException ignored) {
-        }
-    }
 }

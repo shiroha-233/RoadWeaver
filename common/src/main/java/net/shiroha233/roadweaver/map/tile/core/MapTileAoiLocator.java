@@ -28,7 +28,7 @@ public final class MapTileAoiLocator {
     public static int dynamicPlanningRadiusBlocks() {
         ModConfig cfg = ConfigService.get();
         int radiusChunks = cfg != null && cfg.planning() != null
-                ? Math.max(1, cfg.planning().dynamicPlanRadiusChunks())
+                ? Math.max(1, cfg.activePlanning().dynamicPlanRadiusChunks())
                 : RoadConstants.DEFAULT_DYNAMIC_PLAN_RADIUS_CHUNKS;
         radiusChunks = Math.min(RoadConstants.COARSE_REGION_MAX_RADIUS_CHUNKS, radiusChunks);
         return radiusChunks * RoadConstants.CHUNK_SIZE_BLOCKS;

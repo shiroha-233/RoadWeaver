@@ -38,6 +38,10 @@ public interface PathTerrainField {
      */
     default void dispose() {}
 
+    default boolean suppliesSurface(int x, int z) {
+        return hasAccurateSample(x, z);
+    }
+
     default boolean isWaterBiome(int x, int z) {
         if (!contains(x, z)) {
             return false;

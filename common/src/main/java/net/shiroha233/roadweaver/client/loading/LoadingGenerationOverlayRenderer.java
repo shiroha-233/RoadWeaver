@@ -160,11 +160,11 @@ public final class LoadingGenerationOverlayRenderer {
                 printable(snapshot.devicePreference()))));
 
         lines.add(muted(switch (snapshot.stage()) {
-            case EXACT_SAMPLING -> Component.translatable("gui.roadweaver.initgen.exact_batch",
+            case EXACT_SAMPLING, SEED_SAMPLING -> Component.translatable("gui.roadweaver.initgen.exact_batch",
                     snapshot.lastBatchSamples(),
                     snapshot.lastBatchMillis(),
                     exactBatchRate(snapshot));
-            case EXACT_PATHING -> Component.translatable("gui.roadweaver.initgen.exact_paths",
+            case EXACT_PATHING, SEED_PATHING -> Component.translatable("gui.roadweaver.initgen.exact_paths",
                     snapshot.exactPathsDone(),
                     snapshot.exactPathsTotal());
             default -> Component.translatable("gui.roadweaver.initgen.tiles",
@@ -176,12 +176,12 @@ public final class LoadingGenerationOverlayRenderer {
         }));
 
         lines.add(muted(switch (snapshot.stage()) {
-            case EXACT_SAMPLING -> Component.translatable("gui.roadweaver.initgen.exact_throughput",
+            case EXACT_SAMPLING, SEED_SAMPLING -> Component.translatable("gui.roadweaver.initgen.exact_throughput",
                     snapshot.samplesDone(),
                     snapshot.samplesTotal(),
                     format(snapshot.samplesPerSecond()),
                     exactSamplingEta(snapshot));
-            case EXACT_PATHING -> Component.translatable("gui.roadweaver.initgen.exact_paths_remaining",
+            case EXACT_PATHING, SEED_PATHING -> Component.translatable("gui.roadweaver.initgen.exact_paths_remaining",
                     Math.max(0, snapshot.exactPathsTotal() - snapshot.exactPathsDone()),
                     snapshot.stagePercent());
             default -> Component.translatable("gui.roadweaver.initgen.throughput",
@@ -205,7 +205,9 @@ public final class LoadingGenerationOverlayRenderer {
 
         if (fallbackReason != null && !fallbackReason.isBlank()) {
             lines.add(new DebugLine(
-                    Component.translatable("gui.roadweaver.initgen.fallback", fallbackReason),
+                    Component.translatable(session.configuredMode() == TerrainSamplingMode.SEED_PREDICTION
+                            ? "gui.roadweaver.seed_prediction.failure" : "gui.roadweaver.initgen.fallback",
+                            fallbackReason),
                     TEXT_WARNING));
         }
         return lines;
@@ -216,10 +218,11 @@ public final class LoadingGenerationOverlayRenderer {
         if (server != null) {
             ServerLevel level = server.getLevel(Level.OVERWORLD);
             if (level != null) {
-                return TerrainSamplingSessions.forLevel(level).snapshot();
+                return TerrainSamplingSessions.activeSnapshot(level);
             }
         }
-        var configured = config == null ? null : config.planning().terrainSamplingMode();
+        var configured = config == null ? null : config.experimental().enabled()
+                ? TerrainSamplingMode.SEED_PREDICTION : config.planning().terrainSamplingMode();
         return new TerrainSamplingSessionSnapshot(configured, configured, "", "", "");
     }
 

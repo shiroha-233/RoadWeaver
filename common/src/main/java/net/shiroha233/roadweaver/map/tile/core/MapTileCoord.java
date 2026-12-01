@@ -5,8 +5,8 @@ package net.shiroha233.roadweaver.map.tile.core;
  */
 public record MapTileCoord(int zoom, int tileX, int tileZ) {
     public MapTileCoord {
-        if (zoom < 0) {
-            throw new IllegalArgumentException("zoom must be >= 0");
+        if (zoom < MapTileScheme.PREDICTION_MIN_ZOOM || zoom > MapTileScheme.MAX_ZOOM) {
+            throw new IllegalArgumentException("Invalid tile zoom: " + zoom);
         }
     }
 

@@ -1,6 +1,7 @@
 package net.shiroha233.roadweaver.config;
 
 import net.shiroha233.roadweaver.config.sub.BridgeConfig;
+import net.shiroha233.roadweaver.config.sub.ExperimentalRoadConfig;
 import net.shiroha233.roadweaver.config.sub.ClientConfig;
 import net.shiroha233.roadweaver.config.sub.PathfindingCostConfig;
 import net.shiroha233.roadweaver.config.sub.PerformanceConfig;
@@ -20,6 +21,7 @@ import java.util.List;
 public final class ModConfig {
 
     private StructurePredictionConfig structurePrediction = new StructurePredictionConfig();
+    private ExperimentalRoadConfig experimental = new ExperimentalRoadConfig();
     private PlanningConfig planning = new PlanningConfig();
     private PathfindingCostConfig pathfindingCost = new PathfindingCostConfig();
     private RoadAppearanceConfig roadAppearance = new RoadAppearanceConfig();
@@ -42,6 +44,10 @@ public final class ModConfig {
         if (client == null) client = new ClientConfig();
 
         structurePrediction.sanitize();
+        if (experimental == null) {
+            experimental = new ExperimentalRoadConfig();
+        }
+        experimental.sanitize();
         planning.sanitize();
         pathfindingCost.sanitize();
         roadAppearance.sanitize();
@@ -55,6 +61,12 @@ public final class ModConfig {
 
 
     public StructurePredictionConfig structurePrediction() { return structurePrediction; }
+    public ExperimentalRoadConfig experimental() { return experimental; }
+
+    public PlanningConfig activePlanning() {
+        return experimental.enabled() ? experimental.planning() : planning;
+    }
+
     public PlanningConfig planning() { return planning; }
     public PathfindingCostConfig pathfindingCost() { return pathfindingCost; }
     public RoadAppearanceConfig roadAppearance() { return roadAppearance; }
@@ -162,7 +174,11 @@ public final class ModConfig {
     }
 
     public RoadGenerationConfig resolvedRoadGeneration() {
-        return RoadGenerationConfig.from(new RoadGenerationInputs(roadAppearance, pathfindingCost, bridge,
+        return resolvedRoadGeneration(pathfindingCost);
+    }
+
+    public RoadGenerationConfig resolvedRoadGeneration(PathfindingCostConfig costs) {
+        return RoadGenerationConfig.from(new RoadGenerationInputs(roadAppearance, costs, bridge,
                 averagingRadius(), slopeLimitEnabled()));
     }
 

@@ -273,8 +273,8 @@ public final class InitialGenerationProgressTracker {
     private static int computeStagePercent(InitialGenerationStage stage) {
         return switch (stage) {
             case PLANNING -> percent(CONNECTIONS_TOTAL.get(), Math.max(1, CONNECTIONS_TOTAL.get()));
-            case EXACT_SAMPLING -> percent(EXACT_SAMPLES_DONE.get(), EXACT_SAMPLES_TOTAL.get());
-            case EXACT_PATHING -> percent(EXACT_PATHS_DONE.get(), EXACT_PATHS_TOTAL.get());
+            case EXACT_SAMPLING, SEED_SAMPLING -> percent(EXACT_SAMPLES_DONE.get(), EXACT_SAMPLES_TOTAL.get());
+            case EXACT_PATHING, SEED_PATHING -> percent(EXACT_PATHS_DONE.get(), EXACT_PATHS_TOTAL.get());
             case COARSE_SAMPLING -> percent(TILES_LOADED.get(), TILES_TOTAL.get());
             case COARSE_PATHING -> percent(COARSE_PATHS_DONE.get(), COARSE_PATHS_TOTAL.get());
             case ROAD_GENERATION -> percent(CONNECTIONS_DONE.get() + CONNECTIONS_FAILED.get(), CONNECTIONS_TOTAL.get());

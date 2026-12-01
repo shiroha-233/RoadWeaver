@@ -16,6 +16,7 @@ import net.shiroha233.roadweaver.planning.pipeline.TerrainSamplingSessions;
 import net.shiroha233.roadweaver.terrain.AccurateHeightSampler;
 import net.shiroha233.roadweaver.terrain.TerrainSamplingCache;
 import net.shiroha233.roadweaver.terrain.coarse.CoarseTerrainTileCache;
+import net.shiroha233.roadweaver.terrain.prediction.SeedTerrainService;
 import net.shiroha233.roadweaver.util.WorldRootPaths;
 import net.shiroha233.roadweaver.worldgen.road.RoadSpatialIndex;
 import net.shiroha233.roadweaver.worldgen.road.RoadWorldgenPlanCache;
@@ -40,6 +41,7 @@ public final class CacheManager {
     WorldgenFingerprintService.clearMemo();
     TerrainSamplingStats.reset();
     AccurateSamplingStats.reset();
+    SeedTerrainService.clearAll();
     TerrainSamplingSessions.clearAll();
     TerrainSamplingCache.clearAllBiomes();
     AutomaticPlanningSamplingActivities.clearAll();
@@ -82,6 +84,7 @@ public final class CacheManager {
     RoadPlanningService.resetAll();
     SignTextService.clearPending();
     TerrainSamplingStats.reset();
+    SeedTerrainService.clearAll();
     TerrainSamplingSessions.clearAll();
     AccurateHeightSampler.clearAll();
     TerrainSamplingCache.clearAllBiomes();
@@ -107,6 +110,7 @@ public final class CacheManager {
     TerrainSamplingSessions.clear(level);
     AutomaticPlanningSamplingActivities.clear(level);
     AccurateHeightSampler.clearForLevel(level);
+    SeedTerrainService.clear(level);
     TerrainSamplingCache.clearBiomesForLevel(level);
     PlannedPathCache.clear(level);
     RawPathDebugService.clear(level);

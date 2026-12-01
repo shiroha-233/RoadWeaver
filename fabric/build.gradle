@@ -7,6 +7,17 @@ architectury {
 	fabric()
 }
 
+loom {
+	runs {
+		client {
+			// 绕过 Minecraft 26.3 在 Windows 下加载 OpenGL 资源时的 JVM 崩溃（PrismLauncher #6073）。
+			if (System.getProperty('os.name').startsWith('Windows')) {
+				vmArgs '-XX:StackShadowPages=32'
+			}
+		}
+	}
+}
+
 configurations {
 	shadowCommon
 	shadowLwjglNatives

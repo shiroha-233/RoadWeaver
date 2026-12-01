@@ -52,6 +52,12 @@ public final class RoadPathCalculator {
                                                                        int maxSteps,
                                                                        TerrainSamplingCache cache,
                                                                        RoadGenerationConfig cfg) {
+        return calculateAStarRoadPathDetailed(startIn, endIn, width, level, maxSteps, cache, cfg, null);
+    }
+
+    static PathCalculationResult calculateAStarRoadPathDetailed(BlockPos startIn, BlockPos endIn,
+            int width, ServerLevel level, int maxSteps, TerrainSamplingCache cache,
+            RoadGenerationConfig cfg, TerrainSamplingSession session) {
         if (startIn == null || endIn == null || level == null || cache == null || cfg == null) {
             return PathCalculationResult.failure();
         }
@@ -79,7 +85,7 @@ public final class RoadPathCalculator {
                             Math.max(start.getX(), end.getX()) + margin,
                             Math.max(start.getZ(), end.getZ()) + margin),
                     List.of(connection),
-                    pathCfg));
+                    pathCfg), session == null ? TerrainSamplingSessions.forLevel(level) : session);
         } catch (RuntimeException failure) {
             return PathCalculationResult.failure();
         }
@@ -110,6 +116,13 @@ public final class RoadPathCalculator {
             return PathCalculationResult.failure();
         }
         return finalizePath(plannedPath, width, level, cache, null, connection, mode);
+    }
+
+    static PathCalculationResult fromPrediction(List<BlockPos> path, int width, ServerLevel level,
+            TerrainSamplingCache cache, PathTerrainField terrain, int bridgeDepth) {
+        var segments = PathPostProcessor.process(path, width, level, cache, terrain, bridgeDepth,
+                net.shiroha233.roadweaver.pathfinding.impl.SplineHelper.CurveMode.BEZIER_CASTELJAU, null);
+        return new PathCalculationResult(segments, terrain);
     }
 
     private static PathCalculationResult finalizePath(List<BlockPos> rawPath,

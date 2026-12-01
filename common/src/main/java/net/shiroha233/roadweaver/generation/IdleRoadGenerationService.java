@@ -480,10 +480,10 @@ public final class IdleRoadGenerationService {
 
     private static int resolveBaseRadiusChunks(ModConfig cfg) {
         if (cfg == null) return 1;
-        if (cfg.planning().dynamicPlanEnabled()) {
-            return Math.max(1, cfg.planning().dynamicPlanRadiusChunks());
+        if (cfg.activePlanning().dynamicPlanEnabled()) {
+            return Math.max(1, cfg.activePlanning().dynamicPlanRadiusChunks());
         }
-        return Math.max(1, cfg.planning().initialPlanRadiusChunks());
+        return Math.max(1, cfg.activePlanning().initialPlanRadiusChunks());
     }
 
     private static int resolveExpandStepChunks(ModConfig cfg) {

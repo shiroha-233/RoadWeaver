@@ -7,6 +7,8 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.shiroha233.roadweaver.client.map.MapView;
+import net.shiroha233.roadweaver.config.sub.TerrainSamplingMode;
+import net.shiroha233.roadweaver.planning.pipeline.TerrainSamplingSessions;
 import net.shiroha233.roadweaver.map.tile.core.MapTileCoord;
 import net.shiroha233.roadweaver.map.tile.core.MapTileLayer;
 import net.shiroha233.roadweaver.map.tile.core.MapTileRect;
@@ -46,9 +48,18 @@ public abstract class AbstractSingleplayerTileManager {
     this.level = level;
     this.visibleRect = viewRect;
     MapTileLayer selectedLayer = layer();
-    this.visibleTiles = viewRect.coords().stream()
-        .map(coord -> new VisibleTile(coord, ServerMapTileStorage.path(level, selectedLayer, coord)))
-        .toList();
+    try {
+      this.visibleTiles = viewRect.coords().stream()
+          .map(coord -> new VisibleTile(coord, ServerMapTileStorage.path(level, selectedLayer, coord)))
+          .toList();
+    } catch (RuntimeException failure) {
+      if (selectedLayer != MapTileLayer.TERRAIN_PREDICTED) {
+        throw failure;
+      }
+      this.visibleTiles = List.of();
+      TerrainSamplingSessions.forMode(level, TerrainSamplingMode.SEED_PREDICTION)
+          .recordFailure(failure);
+    }
   }
 
   public void render(
@@ -122,15 +133,15 @@ public abstract class AbstractSingleplayerTileManager {
     g.blit(texture, drawX, drawY, drawX + drawW, drawY + drawH, 0.0F, 1.0F, 0.0F, 1.0F);
   }
 
-  private static int chooseZoom(MapView view, int contentW, int contentH) {
+  private int chooseZoom(MapView view, int contentW, int contentH) {
     double ppbX = view.pxPerBlockX(contentW);
     double ppbZ = view.pxPerBlockZ(contentH);
     double ppb = Math.min(ppbX, ppbZ);
     if (ppb <= 0) {
-      return MapTileScheme.MIN_ZOOM;
+      return layer().minZoom();
     }
     double blocksPerPixel = 1.0 / ppb;
-    return MapTileScheme.zoomForBlocksPerPixel(blocksPerPixel);
+    return MapTileScheme.zoomForBlocksPerPixel(blocksPerPixel, layer().minZoom());
   }
 
   private record VisibleTile(MapTileCoord coord, Path path) {}

@@ -62,7 +62,7 @@ public final class ConnectionListUpdater {
             for (ConnectionStatus allowed : allowedFrom) {
                 if (current.status() == allowed) {
                     if (current.status() == target) return Optional.of(current);
-                    StructureConnection updated = new StructureConnection(current.from(), current.to(), target);
+                    StructureConnection updated = current.withStatus(target);
                     connections.set(i, updated);
                     return Optional.of(updated);
                 }

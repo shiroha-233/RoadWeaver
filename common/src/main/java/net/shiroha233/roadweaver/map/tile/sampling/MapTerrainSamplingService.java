@@ -27,6 +27,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
+import net.shiroha233.roadweaver.terrain.prediction.SeedTerrainService;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -57,7 +59,7 @@ public final class MapTerrainSamplingService {
 
     public boolean isAvailable(ServerLevel level) {
         if (level == null) return false;
-        return resolveSamplingMode(TerrainSamplingSessions.forLevel(level).snapshot()) != null;
+        return resolveSamplingMode(TerrainSamplingSessions.activeSnapshot(level)) != null;
     }
 
     public synchronized StartResult start(ServerLevel level,
@@ -69,7 +71,7 @@ public final class MapTerrainSamplingService {
             return StartResult.WORLD_UNAVAILABLE;
         }
 
-        TerrainSamplingMode mode = resolveSamplingMode(TerrainSamplingSessions.forLevel(level).snapshot());
+        TerrainSamplingMode mode = resolveSamplingMode(TerrainSamplingSessions.activeSnapshot(level));
         if (mode == null) {
             return StartResult.MODE_UNAVAILABLE;
         }
@@ -105,6 +107,7 @@ public final class MapTerrainSamplingService {
                 RoadConstants.ASTAR_STEP_MIN,
                 ConfigService.get().pathfindingCost().effectiveAStarStep());
         return switch (mode) {
+            case SEED_PREDICTION -> new PredictionPlan(mode, requestedBounds);
             case FULL_REGION -> createAccuratePlan(requestedBounds, step, mode);
             case LEGACY_DIRECT, COARSE_CORRIDOR -> createCoarsePlan(
                     level, requestedBounds, step, mode);
@@ -147,6 +150,21 @@ public final class MapTerrainSamplingService {
                 sampleCoarse(level, coarsePlan, epoch);
             } else if (plan instanceof AccurateSamplingPlan accuratePlan) {
                 sampleAccurate(level, accuratePlan, epoch);
+            } else if (plan instanceof PredictionPlan) {
+                AtomicLong completed = new AtomicLong();
+                long total = ((long) visibleBounds.maxX() - visibleBounds.minX() + 1)
+                        * ((long) visibleBounds.maxZ() - visibleBounds.minZ() + 1);
+                SeedTerrainService.forLevel(level).prepare(visibleBounds.minX(), visibleBounds.minZ(),
+                        visibleBounds.maxX(), visibleBounds.maxZ(), count -> {
+                            ensureActiveEpoch(epoch);
+                            publish(MapSamplingSnapshot.Stage.SAMPLING_TERRAIN, visibleBounds,
+                                    weightedPercent(completed.addAndGet(count), total, 0,
+                                            TERRAIN_SAMPLING_PERCENT));
+                        }).join();
+                ensureActiveEpoch(epoch);
+                beginPngWrite(visibleBounds);
+                AccurateTerrainPngWriter.writePredicted(level, visibleBounds.minX(), visibleBounds.minZ(),
+                        visibleBounds.maxX(), visibleBounds.maxZ(), pngProgress(visibleBounds));
             } else {
                 throw new IllegalStateException("Unsupported map sampling plan: " + plan.getClass().getName());
             }
@@ -157,6 +175,10 @@ public final class MapTerrainSamplingService {
         } catch (CancellationException cancelled) {
             publish(MapSamplingSnapshot.Stage.FAILED, visibleBounds, snapshot.get().percent());
         } catch (RuntimeException failure) {
+            if (plan.mode() == TerrainSamplingMode.SEED_PREDICTION
+                    && ThreadPoolManager.isEpoch(epoch)) {
+                TerrainSamplingSessions.forMode(level, plan.mode()).recordFailure(failure);
+            }
             publish(MapSamplingSnapshot.Stage.FAILED, visibleBounds, snapshot.get().percent());
             LOGGER.warn("主动地图采样失败 dimension={} mode={} bounds=[{},{} -> {},{}]",
                     level.dimension().identifier(),
@@ -317,11 +339,14 @@ public final class MapTerrainSamplingService {
         }
     }
 
-    private sealed interface SamplingPlan permits CoarseSamplingPlan, AccurateSamplingPlan {
+    private sealed interface SamplingPlan permits CoarseSamplingPlan, AccurateSamplingPlan, PredictionPlan {
         TerrainSamplingMode mode();
 
         MapSamplingBounds visibleBounds();
     }
+
+    private record PredictionPlan(TerrainSamplingMode mode,
+                                  MapSamplingBounds visibleBounds) implements SamplingPlan {}
 
     private record CoarseSamplingPlan(TerrainSamplingMode mode,
                                       MapSamplingBounds visibleBounds,

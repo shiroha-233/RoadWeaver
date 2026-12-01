@@ -5,11 +5,9 @@ import net.shiroha233.roadweaver.config.sub.TerrainSamplingMode;
 import net.shiroha233.roadweaver.core.model.StructureConnection;
 import net.shiroha233.roadweaver.progress.InitialGenerationProgressTracker;
 import net.shiroha233.roadweaver.progress.InitialGenerationStage;
-import net.shiroha233.roadweaver.map.tile.storage.AccurateTerrainMapFingerprintGuard;
 import net.shiroha233.roadweaver.terrain.AccurateHeightSampler;
 import net.shiroha233.roadweaver.terrain.accurate.AcceleratedSamplingUnavailableException;
 import net.shiroha233.roadweaver.terrain.TerrainSamplingCache;
-import net.shiroha233.roadweaver.map.tile.writer.AccurateTerrainPngWriter;
 import net.shiroha233.roadweaver.terrain.accurate.AccurateTerrainRegion;
 import net.shiroha233.roadweaver.terrain.AccurateTerrainRegionSampler;
 import net.shiroha233.roadweaver.terrain.accurate.AccurateRegionLimitExceededException;
@@ -26,7 +24,6 @@ final class FullRegionPlanningAdapter implements RoadTerrainPlanningPort {
         TerrainSamplingCache cache = new TerrainSamplingCache();
         AccurateTerrainRegion region = null;
         try {
-            AccurateTerrainMapFingerprintGuard.ensure(request.level());
             AccurateHeightSampler sampler = cache.getAccurateSampler(request.level());
             if (!sampler.supportsAcceleratedSampling()) {
                 throw new FullRegionUnavailableException("FP64 OpenCL GPU is unavailable");
@@ -55,10 +52,6 @@ final class FullRegionPlanningAdapter implements RoadTerrainPlanningPort {
                 } finally {
                     InitialGenerationProgressTracker.recordExactPathDone();
                 }
-            }
-            try {
-                AccurateTerrainPngWriter.writeTerrainTiles(request.level(), region);
-            } catch (RuntimeException ignored) {
             }
             return new Result(TerrainSamplingMode.FULL_REGION, paths);
         } catch (java.util.concurrent.CancellationException interrupted) {

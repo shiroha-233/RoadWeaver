@@ -1,4 +1,12 @@
 {
+  "gui.roadweaver.initgen.stage.seed_sampling": "正在按种子预测地形",
+  "gui.roadweaver.initgen.stage.seed_pathing": "正在使用预测地形寻路",
+  "gui.roadweaver.seed_prediction.failure": "种子地形任务失败：%s",
+  "config.roadweaver.category.seed_prediction": "实验性种子地形",
+  "config.roadweaver.seed_prediction.enabled": "启用实验性道路生成",
+  "config.roadweaver.seed_prediction.enabled.tooltip": "新任务使用 CPU 逐方块柱预测地形。已提交的道路继续使用提交时的配置。",
+  "config.roadweaver.seed_prediction.step.tooltip": "寻路节点间距（1–128 格）。地形始终逐柱采样。",
+  "config.roadweaver.terrain_sampling_mode.option.seed_prediction": "种子预测（CPU）",
   "category.roadweaver": "RoadWeaver",
   "gui.roadweaver.config": "配置",
   "gui.roadweaver.config_button": "RoadWeaver 配置",

@@ -13,6 +13,16 @@ This project includes code adapted from:
 
 The original work is dedicated to the public domain under CC0 1.0; attribution is not legally required, but is provided here out of respect and for transparency.
 
+- Turbo for Distant Horizons (MIT), Copyright (c) 2026 Pocky
+  Source: https://github.com/Pocky-l/dhturbo/tree/fa3d3c74d4931120847379817a994cbbd300a251
+  Version: v1.6.1+26.3
+  The seed terrain predictor adapts cave stripping, interpolation discovery, surface
+  search and the cave-aware density lattice from CaveStripper, SurfaceSampler and
+  SurfaceTile. RoadWeaver checks the sign of the final density using Minecraft's
+  interval bounds and samples one column per block for road planning and the map.
+  License: common/src/main/resources/META-INF/licenses/dhturbo-MIT.txt
+  In distributed JARs: META-INF/licenses/dhturbo-MIT.txt
+
 Additional Acknowledgments
 
 - The map is inspired by RoadArchitect: https://github.com/Shadscure/RoadArchitect

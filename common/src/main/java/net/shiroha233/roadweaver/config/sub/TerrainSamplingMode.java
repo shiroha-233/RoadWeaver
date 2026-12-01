@@ -15,5 +15,7 @@ public enum TerrainSamplingMode {
     /**
      * 先为整个规划区域构建精确地形场；若会话内判定不可用，可降级为 COARSE_CORRIDOR。
      */
-    FULL_REGION
+    FULL_REGION,
+
+    SEED_PREDICTION
 }

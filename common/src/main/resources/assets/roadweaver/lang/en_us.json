@@ -1,4 +1,12 @@
 {
+  "gui.roadweaver.initgen.stage.seed_sampling": "Predicting terrain from the seed",
+  "gui.roadweaver.initgen.stage.seed_pathing": "Searching roads on predicted terrain",
+  "gui.roadweaver.seed_prediction.failure": "Terrain prediction failed: %s",
+  "config.roadweaver.category.seed_prediction": "Experimental Seed Terrain",
+  "config.roadweaver.seed_prediction.enabled": "Use experimental road generation",
+  "config.roadweaver.seed_prediction.enabled.tooltip": "New tasks predict every block column on the CPU. Queued roads keep their original settings.",
+  "config.roadweaver.seed_prediction.step.tooltip": "Path node spacing (1–128 blocks). Terrain is always sampled at one block per column.",
+  "config.roadweaver.terrain_sampling_mode.option.seed_prediction": "Seed terrain (CPU)",
   "category.roadweaver": "RoadWeaver",
   "gui.roadweaver.config": "Config",
   "gui.roadweaver.config_button": "RoadWeaver Config",

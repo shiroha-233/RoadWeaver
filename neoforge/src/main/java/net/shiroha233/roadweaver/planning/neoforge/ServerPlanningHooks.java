@@ -61,6 +61,7 @@ public final class ServerPlanningHooks {
     }
 
     StructureDiscoveryService.discoverFromLevel(overworld);
+    RoadPlanningService.resumePending(overworld);
     RoadGenerationService.onServerStarted();
 
     if (event.getServer().isDedicatedServer()) {

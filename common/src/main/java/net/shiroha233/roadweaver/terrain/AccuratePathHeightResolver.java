@@ -27,7 +27,7 @@ public final class AccuratePathHeightResolver {
                 missing.add(position);
             }
         }
-        Map<Long, AccurateHeightSample> sampled = sampler.samplePositions(missing);
+        Map<Long, AccurateHeightSample> sampled = missing.isEmpty() ? Map.of() : sampler.samplePositions(missing);
 
         List<BlockPos> resolved = new ArrayList<>(path.size());
         for (BlockPos position : path) {
@@ -44,6 +44,6 @@ public final class AccuratePathHeightResolver {
     }
 
     private static boolean hasAccurateTerrainSample(PathTerrainField terrain, BlockPos position) {
-        return terrain != null && terrain.hasAccurateSample(position.getX(), position.getZ());
+        return terrain != null && terrain.suppliesSurface(position.getX(), position.getZ());
     }
 }

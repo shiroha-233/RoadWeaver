@@ -42,11 +42,15 @@ public final class PathfindingHelper {
     }
 
     public static int calculateTerrainStability(PathTerrainField terrain, BlockPos pos, int y, int step) {
+        return calculateTerrainStability(terrain, pos.getX(), pos.getZ(), y, step);
+    }
+
+    static int calculateTerrainStability(PathTerrainField terrain, int x, int z, int y, int step) {
         int cost = 0;
-        if (neighborDiffersOrMissing(terrain, pos.getX() + step, pos.getZ(), y)) cost++;
-        if (neighborDiffersOrMissing(terrain, pos.getX() - step, pos.getZ(), y)) cost++;
-        if (neighborDiffersOrMissing(terrain, pos.getX(), pos.getZ() + step, y)) cost++;
-        if (neighborDiffersOrMissing(terrain, pos.getX(), pos.getZ() - step, y)) cost++;
+        if (neighborDiffersOrMissing(terrain, x + step, z, y)) cost++;
+        if (neighborDiffersOrMissing(terrain, x - step, z, y)) cost++;
+        if (neighborDiffersOrMissing(terrain, x, z + step, y)) cost++;
+        if (neighborDiffersOrMissing(terrain, x, z - step, y)) cost++;
         return cost;
     }
 

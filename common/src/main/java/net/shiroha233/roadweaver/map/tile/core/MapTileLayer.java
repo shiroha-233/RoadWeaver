@@ -6,6 +6,7 @@ package net.shiroha233.roadweaver.map.tile.core;
 public enum MapTileLayer {
     TERRAIN_COARSE("terrain_coarse"),
     TERRAIN_ACCURATE("terrain_accurate"),
+    TERRAIN_PREDICTED("terrain_predicted"),
     OVERLAY("overlay");
 
     private final String folderName;
@@ -14,11 +15,15 @@ public enum MapTileLayer {
         this.folderName = folderName;
     }
 
+    public int minZoom() {
+        return this == TERRAIN_PREDICTED ? MapTileScheme.PREDICTION_MIN_ZOOM : MapTileScheme.MIN_ZOOM;
+    }
+
     public String folderName() {
         return folderName;
     }
 
     public boolean isTerrainLayer() {
-        return this == TERRAIN_COARSE || this == TERRAIN_ACCURATE;
+        return this != OVERLAY;
     }
 }

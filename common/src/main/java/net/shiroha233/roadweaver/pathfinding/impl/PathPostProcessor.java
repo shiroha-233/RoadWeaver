@@ -11,6 +11,7 @@ import net.shiroha233.roadweaver.terrain.TerrainSamplingCache;
 import net.shiroha233.roadweaver.pathfinding.impl.SplineHelper.CurveMode;
 import net.shiroha233.roadweaver.pathfinding.impl.SplineHelper.Vec2d;
 import net.shiroha233.roadweaver.terrain.api.PathTerrainField;
+import net.shiroha233.roadweaver.terrain.prediction.PredictedTerrainField;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -65,7 +66,7 @@ public final class PathPostProcessor {
             rawTargetY[i] = rawPath.get(i).getY();
         }
 
-        AccurateHeightSampler sampler = accurate != null
+        AccurateHeightSampler sampler = accurate != null || terrain instanceof PredictedTerrainField
                 ? accurate
                 : (cache != null ? cache.getAccurateSampler(level) : AccurateHeightSampler.create(level));
 
@@ -81,7 +82,8 @@ public final class PathPostProcessor {
         List<Vec2d> splinePoints = generateSplinePoints(controlPoints, bridgeMask, curveMode);
         List<Double> centerDists = new ArrayList<>();
         List<BlockPos> centers = extractCenters(splinePoints, rawPath, rawTargetY, centerDists);
-        centers = AccuratePathHeightResolver.resolve(centers, null, sampler);
+        centers = AccuratePathHeightResolver.resolve(centers,
+                terrain instanceof PredictedTerrainField ? terrain : null, sampler);
         return rasterizeSegments(splinePoints, centers, centerDists, width);
     }
 
@@ -270,14 +272,14 @@ public final class PathPostProcessor {
         boolean[] mask = new boolean[n];
         List<BlockPos> missing = new ArrayList<>();
         for (BlockPos node : nodes) {
-            if (terrain == null || !terrain.hasAccurateSample(node.getX(), node.getZ())) {
+            if (terrain == null || !terrain.suppliesSurface(node.getX(), node.getZ())) {
                 missing.add(node);
             }
         }
-        Map<Long, AccurateHeightSample> samples = sampler.samplePositions(missing);
+        Map<Long, AccurateHeightSample> samples = missing.isEmpty() ? Map.of() : sampler.samplePositions(missing);
         for (int i = 0; i < n; i++) {
             BlockPos p = nodes.get(i);
-            if (terrain != null && terrain.hasAccurateSample(p.getX(), p.getZ())) {
+            if (terrain != null && terrain.suppliesSurface(p.getX(), p.getZ())) {
                 mask[i] = terrain.isBridgeWater(p.getX(), p.getZ(), bridgeMinWaterDepth);
                 continue;
             }

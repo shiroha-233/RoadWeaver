@@ -17,7 +17,7 @@ public final class TerrainSamplingSession {
         this.snapshot = new AtomicReference<>(new TerrainSamplingSessionSnapshot(
                 this.configuredMode,
                 this.configuredMode,
-                "",
+                this.configuredMode == TerrainSamplingMode.SEED_PREDICTION ? "CPU" : "",
                 "",
                 ""));
     }
@@ -62,6 +62,16 @@ public final class TerrainSamplingSession {
                 return;
             }
         }
+    }
+
+    public void recordFailure(Throwable failure) {
+        Throwable cause = failure;
+        while (cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        String reason = cause.toString();
+        snapshot.updateAndGet(current -> new TerrainSamplingSessionSnapshot(
+                configuredMode, current.effectiveMode(), current.backend(), current.device(), reason));
     }
 
     public boolean downgrade(String reason, String backend, String device) {

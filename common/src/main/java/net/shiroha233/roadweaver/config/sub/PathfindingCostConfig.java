@@ -10,6 +10,19 @@ public final class PathfindingCostConfig implements SubConfig {
     /** 寻路算法枚举 */
     public enum PathfindingAlgorithm { ASTAR_BASIC, ASTAR_BIDIRECTIONAL, GRADIENT_DESCENT, POTENTIAL_FIELD }
 
+    private transient boolean blockSteps;
+
+    public static PathfindingCostConfig forPrediction() {
+        PathfindingCostConfig costs = new PathfindingCostConfig();
+        costs.aStarStep = 4;
+        costs.useBlockSteps();
+        return costs;
+    }
+
+    public void useBlockSteps() {
+        blockSteps = true;
+    }
+
     private double orthoStepCost = RoadConstants.DEFAULT_ORTHO_STEP_COST;
     private double diagStepCost = RoadConstants.DEFAULT_DIAG_STEP_COST;
     private int elevationWeight = RoadConstants.DEFAULT_ELEVATION_WEIGHT;
@@ -45,6 +58,7 @@ public final class PathfindingCostConfig implements SubConfig {
     @Override
     public PathfindingCostConfig snapshot() {
         PathfindingCostConfig copy = new PathfindingCostConfig();
+        copy.blockSteps = blockSteps;
         copy.orthoStepCost = this.orthoStepCost;
         copy.diagStepCost = this.diagStepCost;
         copy.elevationWeight = this.elevationWeight;
@@ -90,6 +104,9 @@ public final class PathfindingCostConfig implements SubConfig {
     public PathfindingAlgorithm algorithm() { return pathfindingAlgorithm; }
     public void setAlgorithm(PathfindingAlgorithm v) { this.pathfindingAlgorithm = v; }
     public int effectiveAStarStep() {
+        if (blockSteps) {
+            return Math.clamp(aStarStep, 1, RoadConstants.ASTAR_STEP_MAX);
+        }
         if (aStarStep < RoadConstants.ASTAR_STEP_MIN) return RoadConstants.DEFAULT_ASTAR_STEP;
         if (aStarStep > RoadConstants.ASTAR_STEP_MAX) return RoadConstants.ASTAR_STEP_MAX;
         return aStarStep;

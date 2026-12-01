@@ -6,6 +6,7 @@ import net.shiroha233.roadweaver.config.sub.PathfindingCostConfig;
 import net.shiroha233.roadweaver.config.sub.TerrainSamplingMode;
 import net.shiroha233.roadweaver.core.model.StructureConnection;
 import net.shiroha233.roadweaver.persistence.WorldgenFingerprintService;
+import net.shiroha233.roadweaver.terrain.prediction.SeedTerrainService;
 import net.shiroha233.roadweaver.util.FileStoragePathResolver;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -159,6 +160,10 @@ public final class PlannedPathCache {
     private static String fingerprintOrNull(ServerLevel level,
                                             TerrainSamplingMode effectiveMode,
                                             PathfindingCostConfig config) {
+        if (effectiveMode == TerrainSamplingMode.SEED_PREDICTION) {
+            return PlannedPathFingerprintService.create(
+                    SeedTerrainService.fingerprintFor(level), effectiveMode, config);
+        }
         try {
             return PlannedPathFingerprintService.create(
                     WorldgenFingerprintService.forLevel(level, PATH_WORLDGEN_SCHEMA),

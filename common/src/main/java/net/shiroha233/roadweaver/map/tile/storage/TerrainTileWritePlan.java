@@ -25,7 +25,7 @@ public final class TerrainTileWritePlan {
             return List.of();
         }
         ArrayList<MapTileCoord> missing = new ArrayList<>();
-        for (int zoom = MapTileScheme.MIN_ZOOM; zoom <= MapTileScheme.MAX_ZOOM; zoom++) {
+        for (int zoom = layer.minZoom(); zoom <= MapTileScheme.MAX_ZOOM; zoom++) {
             MapTileRect rect = MapTileScheme.tileRectForBlockRect(
                     zoom, minBlockX, minBlockZ, maxBlockX, maxBlockZ);
             for (int tileZ = rect.minTileZ(); tileZ <= rect.maxTileZ(); tileZ++) {

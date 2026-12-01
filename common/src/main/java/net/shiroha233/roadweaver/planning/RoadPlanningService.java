@@ -14,15 +14,6 @@ import net.shiroha233.roadweaver.core.model.StructureConnection;
 import net.shiroha233.roadweaver.core.model.StructureInfo;
 import net.shiroha233.roadweaver.map.MapPatchService;
 import net.shiroha233.roadweaver.map.StructureIndexService;
-import net.shiroha233.roadweaver.map.tile.backfill.AccurateTerrainTileBackfillService;
-import net.shiroha233.roadweaver.map.tile.core.MapTileCoord;
-import net.shiroha233.roadweaver.map.tile.core.MapTileLayer;
-import net.shiroha233.roadweaver.map.tile.core.MapTileRect;
-import net.shiroha233.roadweaver.map.tile.core.MapTileScheme;
-import net.shiroha233.roadweaver.map.tile.storage.AccurateTerrainMapFingerprintGuard;
-import net.shiroha233.roadweaver.map.tile.storage.ServerMapTileStorage;
-import net.shiroha233.roadweaver.map.tile.writer.CoarseTerrainPngWriter;
-import net.shiroha233.roadweaver.network.platform.ServerMapPlanningActivityBridge;
 import net.shiroha233.roadweaver.persistence.ConnectionListUpdater;
 import net.shiroha233.roadweaver.persistence.StructureFileStorage;
 import net.shiroha233.roadweaver.persistence.WorldDataProvider;
@@ -32,6 +23,7 @@ import net.shiroha233.roadweaver.planning.path.RawPathDebugService;
 import net.shiroha233.roadweaver.planning.pipeline.AutomaticPlanningSamplingActivities;
 import net.shiroha233.roadweaver.planning.pipeline.AutomaticPlanningSamplingBounds;
 import net.shiroha233.roadweaver.planning.pipeline.RoadTerrainPlanningPipeline;
+import net.shiroha233.roadweaver.planning.pipeline.SeedRoadPlanning;
 import net.shiroha233.roadweaver.planning.pipeline.RoadTerrainPlanningPort;
 import net.shiroha233.roadweaver.planning.pipeline.TerrainSamplingSessions;
 import net.shiroha233.roadweaver.progress.InitialGenerationProgressTracker;
@@ -49,10 +41,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import net.shiroha233.roadweaver.terrain.prediction.SeedTerrainService;
 import net.shiroha233.roadweaver.util.PlanningUtils;
 
 /**
@@ -61,9 +56,12 @@ import net.shiroha233.roadweaver.util.PlanningUtils;
 public final class RoadPlanningService {
     private RoadPlanningService() {}
 
+    private static final String INITIAL_REGION = "initial";
     private static final Logger LOGGER = LoggerFactory.getLogger("roadweaver");
-    private static final Set<TerrainRepairKey> TERRAIN_REPAIR_TILES = ConcurrentHashMap.newKeySet();
     private static final Set<Long> ROAD_BACKFILL_PLAN_TILES = ConcurrentHashMap.newKeySet();
+    private record PredictionTile(ServerLevel level, String scope, long key) {}
+    private static final Map<PredictionTile, Long> PREDICTION_RUNNING = new ConcurrentHashMap<>();
+    private static final Map<ServerLevel, Long> PREDICTION_RETRY_AFTER = new ConcurrentHashMap<>();
     private static final Set<Long> PLANNING_TILES = ConcurrentHashMap.newKeySet();
     private static final RoadTerrainPlanningPipeline TERRAIN_PLANNING = new RoadTerrainPlanningPipeline();
 
@@ -74,19 +72,28 @@ public final class RoadPlanningService {
 
     public static void initialPlan(ServerLevel level) {
         if (level == null || !Level.OVERWORLD.equals(level.dimension())) return;
-        ServerMapTileStorage.migrateLegacyTerrainTiles(level);
-        AccurateTerrainMapFingerprintGuard.ensure(level);
-        InitialGenerationProgressTracker.enterStage(InitialGenerationStage.PLANNING, "discovering_structures");
-        ModConfig cfg = ConfigService.get();
-        int radiusChunks = Math.max(1, cfg.planning().initialPlanRadiusChunks());
-        BlockPos spawn = level.getRespawnData().pos();
-        int cx = spawn.getX() >> 4;
-        int cz = spawn.getZ() >> 4;
-        int minX = (cx - radiusChunks) * 16;
-        int maxX = (cx + radiusChunks) * 16;
-        int minZ = (cz - radiusChunks) * 16;
-        int maxZ = (cz + radiusChunks) * 16;
-        planRect(level, minX, minZ, maxX, maxZ);
+        RegionPlan saved = StructureFileStorage.pendingRegions(level).get(INITIAL_REGION);
+        RegionPlan plan = saved == null ? initialRegion(level) : saved;
+        InitialGenerationProgressTracker.enterStage(
+                InitialGenerationStage.PLANNING, "discovering_structures");
+        StructureFileStorage.saveRegion(level, INITIAL_REGION, plan);
+        long epoch = ThreadPoolManager.currentEpoch();
+        try {
+            var incoming = computeRegion(level, plan,
+                    WorldDataProvider.getInstance().getStructureConnections(level), epoch, true, false);
+            commitConnections(level, incoming);
+            finishRegion(level, INITIAL_REGION, plan);
+        } catch (RuntimeException failure) {
+            if (cancelled(epoch, failure)) {
+                throw failure;
+            }
+            StructureFileStorage.saveRegion(level, INITIAL_REGION, null);
+            if (!plan.settings().predicted()) {
+                throw failure;
+            }
+            LOGGER.error("初始种子地形规划失败", failure);
+            reportPlanningFailure(level, plan, failure);
+        }
     }
 
     /** 共享池积压超过该值时暂停提交新的规划任务，形成提交端背压。 */
@@ -97,27 +104,45 @@ public final class RoadPlanningService {
         ServerLevel level = player.level();
         if (!Level.OVERWORLD.equals(level.dimension())) return;
         ModConfig cfg = ConfigService.get();
-        if (!cfg.planning().dynamicPlanEnabled()) return;
+        boolean predicted = cfg.experimental().enabled();
+        var planning = predicted ? cfg.experimental().planning() : cfg.planning();
+        if (!planning.dynamicPlanEnabled()) return;
         if (ThreadPoolManager.sharedBacklog() > SHARED_BACKLOG_LIMIT) return;
-        int radiusChunks = Math.max(1, cfg.planning().dynamicPlanRadiusChunks());
-        int stride = Math.max(1, cfg.planning().dynamicPlanStrideChunks());
-        int tile = Math.max(RoadConstants.PLAN_TILE_MIN, Math.min(RoadConstants.PLAN_TILE_MAX, stride));
+        int radiusChunks = Math.max(1, planning.dynamicPlanRadiusChunks());
+        int stride = Math.max(1, planning.dynamicPlanStrideChunks());
+        int tile = tileSize(stride);
         int pcx = player.chunkPosition().x();
         int pcz = player.chunkPosition().z();
         int kx = floorDiv(pcx, tile);
         int kz = floorDiv(pcz, tile);
         long key = (((long) kx) << 32) ^ (kz & 0xffffffffL);
         int minX = (pcx - radiusChunks) * 16;
-        int maxX = (pcx + radiusChunks) * 16;
+        int maxX = (pcx + radiusChunks) * 16 - (predicted ? 1 : 0);
         int minZ = (pcz - radiusChunks) * 16;
-        int maxZ = (pcz + radiusChunks) * 16;
+        int maxZ = (pcz + radiusChunks) * 16 - (predicted ? 1 : 0);
+        if (predicted) {
+            var anchor = seedAnchor(radiusChunks, tile, pcx, pcz);
+            Long retryAfter = PREDICTION_RETRY_AFTER.get(level);
+            if ((retryAfter != null && System.nanoTime() - retryAfter < 0)
+                    || hasNearbySeedPlan(level, anchor, kx, kz, pcx, pcz)) {
+                return;
+            }
+            RegionPlan plan = RegionPlan.capture(minX, minZ, maxX, maxZ, cfg, true).withSeedAnchor(anchor);
+            try {
+                enqueueRegion(level, UUID.randomUUID().toString(), plan);
+            } catch (RuntimeException failure) {
+                delaySeedRetry(level);
+                reportPlanningFailure(level, plan, failure);
+                LOGGER.warn("无法提交种子地形动态规划", failure);
+            }
+            return;
+        }
         WorldDataProvider provider0 = WorldDataProvider.getInstance();
         boolean alreadyPlanned = provider0.isPlannedTile(level, key);
         boolean hasExistingRoads = RoadShardStorage.hasRoadInRect(level, minX, minZ, maxX, maxZ);
         boolean backfillPlan = hasExistingRoads && markRoadBackfillPlanTile(level, key);
         boolean shouldPlan = !alreadyPlanned || backfillPlan;
         if (!shouldPlan) {
-            ensureTerrainMapTilesAsync(level, key, minX, minZ, maxX, maxZ);
             return;
         }
         if (!markPlanningTile(level, key)) {
@@ -130,7 +155,8 @@ public final class RoadPlanningService {
                     cfg.planning().terrainSamplingMode());
             AutomaticPlanningSamplingActivities.Activity activity = samplingActivity;
             long epoch = ThreadPoolManager.currentEpoch();
-            planRectAsync(level, minX, minZ, maxX, maxZ).whenComplete((ignored, error) -> {
+            RegionPlan plan = RegionPlan.capture(minX, minZ, maxX, maxZ, cfg, false);
+            enqueueRegion(level, UUID.randomUUID().toString(), plan).whenComplete((ignored, error) -> {
                 try {
                     if (error != null || !ThreadPoolManager.isEpoch(epoch)) {
                         if (backfillPlan) unmarkRoadBackfillPlanTile(level, key);
@@ -139,9 +165,6 @@ public final class RoadPlanningService {
                             LOGGER.warn("动态规划 tile 失败，保留重试机会 dimension={} tile=[{},{}]", level.dimension().identifier(), kx, kz, error);
                         }
                         return;
-                    }
-                    if (hasExistingRoads) {
-                        ensureTerrainMapTilesAsync(level, key, minX, minZ, maxX, maxZ);
                     }
                     markPlannedTile(level, key, pcx, pcz);
                     prunePlannedIfTooLarge(level);
@@ -158,6 +181,42 @@ public final class RoadPlanningService {
             finishDynamicPlanningSampling(level, samplingActivity);
             throw submissionFailure;
         }
+    }
+
+    private static int tileSize(int stride) {
+        return Math.clamp(stride, RoadConstants.PLAN_TILE_MIN, RoadConstants.PLAN_TILE_MAX);
+    }
+
+    private static long packedPair(int x, int z) {
+        return ((long) x << 32) | Integer.toUnsignedLong(z);
+    }
+
+    private static RegionPlan.SeedAnchor seedAnchor(int radius, int stride, int cx, int cz) {
+        return new RegionPlan.SeedAnchor(radius, stride,
+                packedPair(floorDiv(cx, stride), floorDiv(cz, stride)), packedPair(cx, cz));
+    }
+
+    private static boolean hasNearbySeedPlan(ServerLevel level, RegionPlan.SeedAnchor anchor,
+                                              int kx, int kz, int cx, int cz) {
+        String scope = anchor.scope();
+        for (int z = kz - 1; z <= kz + 1; z++) {
+            for (int x = kx - 1; x <= kx + 1; x++) {
+                long key = packedPair(x, z);
+                if (nearSeedCenter(PREDICTION_RUNNING.get(new PredictionTile(level, scope, key)), cx, cz, anchor.stride())
+                        || nearSeedCenter(StructureFileStorage.getSeedPlanningCenter(level, scope, key),
+                                cx, cz, anchor.stride())) return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean nearSeedCenter(Long center, int cx, int cz, int stride) {
+        return center != null && Math.abs((long) cx - (int) (center >> 32)) < stride
+                && Math.abs((long) cz - center.intValue()) < stride;
+    }
+
+    private static void delaySeedRetry(ServerLevel level) {
+        PREDICTION_RETRY_AFTER.put(level, System.nanoTime() + TimeUnit.SECONDS.toNanos(10));
     }
 
     private static boolean markRoadBackfillPlanTile(ServerLevel level, long tileKey) {
@@ -189,7 +248,6 @@ public final class RoadPlanningService {
         AutomaticPlanningSamplingActivities.Activity activity = AutomaticPlanningSamplingActivities.begin(
                 level,
                 new AutomaticPlanningSamplingBounds(minBlockX, minBlockZ, maxBlockX, maxBlockZ));
-        publishDynamicPlanningSampling(level);
         return activity;
     }
 
@@ -199,150 +257,10 @@ public final class RoadPlanningService {
             return;
         }
         activity.close();
-        publishDynamicPlanningSampling(level);
-    }
-
-    private static void publishDynamicPlanningSampling(ServerLevel level) {
-        if (level == null) {
-            return;
-        }
-        try {
-            ServerMapPlanningActivityBridge.broadcast(level);
-        } catch (RuntimeException failure) {
-            LOGGER.debug("自动规划采样范围同步失败 dimension={}", level.dimension().identifier(), failure);
-        }
     }
 
     private static void markPlannedTile(ServerLevel level, long tileKey, int centerChunkX, int centerChunkZ) {
         WorldDataProvider.getInstance().markPlannedTile(level, tileKey, centerChunkX, centerChunkZ);
-    }
-
-    private static void ensureTerrainMapTilesAsync(ServerLevel level,
-                                                   long tileKey,
-                                                   int minBlockX,
-                                                   int minBlockZ,
-                                                   int maxBlockX,
-                                                   int maxBlockZ) {
-        TerrainSamplingMode effectiveMode = TerrainSamplingSessions.forLevel(level).effectiveMode();
-        if (effectiveMode == TerrainSamplingMode.LEGACY_DIRECT) {
-            return;
-        }
-        MapTileLayer layer = effectiveMode == TerrainSamplingMode.FULL_REGION
-                ? MapTileLayer.TERRAIN_ACCURATE
-                : MapTileLayer.TERRAIN_COARSE;
-        TerrainRepairKey repairKey = new TerrainRepairKey(tileKey, layer);
-        if (TERRAIN_REPAIR_TILES.contains(repairKey)) return;
-        if (hasCompleteTerrainTiles(level, layer, minBlockX, minBlockZ, maxBlockX, maxBlockZ)) {
-            TERRAIN_REPAIR_TILES.add(repairKey);
-            return;
-        }
-        if (!TERRAIN_REPAIR_TILES.add(repairKey)) return;
-        ComputeService.runAsync(ThreadPoolManager.TaskRole.MAP, () -> {
-            CoarseTerrainRegion region = null;
-            boolean completed = false;
-            try {
-                ModConfig cfg = ConfigService.get();
-                int step = cfg.pathfindingCost().effectiveAStarStep();
-                if (layer == MapTileLayer.TERRAIN_ACCURATE) {
-                    completed = AccurateTerrainTileBackfillService.backfillMissing(
-                            level, minBlockX, minBlockZ, maxBlockX, maxBlockZ, step);
-                } else {
-                    region = CoarseTerrainRegionSampler.sample(
-                            level, minBlockX, minBlockZ, maxBlockX, maxBlockZ, step);
-                    CoarseTerrainPngWriter.writeTerrainTiles(level, region);
-                    completed = true;
-                }
-                if (completed) {
-                    LOGGER.info("已补全规划区域地图瓦片 dimension={} layer={} min=({}, {}) max=({}, {})",
-                            level.dimension().identifier(), layer, minBlockX, minBlockZ, maxBlockX, maxBlockZ);
-                }
-            } catch (RuntimeException e) {
-                LOGGER.warn("补全规划区域地图瓦片失败 dimension={} layer={}",
-                        level.dimension().identifier(), layer, e);
-            } finally {
-                if (region != null) region.dispose();
-                if (!completed) {
-                    TERRAIN_REPAIR_TILES.remove(repairKey);
-                }
-            }
-        });
-    }
-
-    private static boolean hasCompleteTerrainTiles(ServerLevel level,
-                                                   MapTileLayer layer,
-                                                   int minBlockX,
-                                                   int minBlockZ,
-                                                   int maxBlockX,
-                                                   int maxBlockZ) {
-        for (int zoom = MapTileScheme.MIN_ZOOM; zoom <= MapTileScheme.MAX_ZOOM; zoom++) {
-            MapTileRect rect = MapTileScheme.tileRectForBlockRect(zoom, minBlockX, minBlockZ, maxBlockX, maxBlockZ);
-            for (MapTileCoord coord : rect.coords()) {
-                int intersectionMinX = Math.max(minBlockX, MapTileScheme.tileMinBlockX(coord));
-                int intersectionMinZ = Math.max(minBlockZ, MapTileScheme.tileMinBlockZ(coord));
-                int intersectionMaxX = Math.min(maxBlockX, MapTileScheme.tileMaxBlockX(coord));
-                int intersectionMaxZ = Math.min(maxBlockZ, MapTileScheme.tileMaxBlockZ(coord));
-                if (!ServerMapTileStorage.hasCoverage(
-                        level, layer, coord,
-                        intersectionMinX, intersectionMinZ, intersectionMaxX, intersectionMaxZ)) {
-                    return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    private static void planRect(ServerLevel level, int minBlockX, int minBlockZ, int maxBlockX, int maxBlockZ) {
-        List<BlockPos> points = new ArrayList<>();
-        HashSet<Long> seenPos = new HashSet<>();
-        collectStructurePointsInto(level, minBlockX, minBlockZ, maxBlockX, maxBlockZ, points, seenPos);
-        if (points.size() < 2) return;
-
-        ModConfig cfg0 = ConfigService.get();
-        NetworkPlanner planner = NetworkPlannerFactory.create(cfg0.planning().planningAlgorithm());
-        List<StructureConnection> primaryEdges = planner.plan(points, RoadConstants.DEFAULT_PLAN_MAX_EDGE_LEN_BLOCKS);
-        if (primaryEdges.isEmpty()) return;
-
-        WorldDataProvider provider = WorldDataProvider.getInstance();
-        List<StructureConnection> existing = provider.getStructureConnections(level);
-
-        ArrayList<StructureConnection> existingInRect = new ArrayList<>();
-        if (existing != null) {
-            for (StructureConnection c : existing) {
-                if (inRect2d(c.from(), minBlockX, minBlockZ, maxBlockX, maxBlockZ)
-                        && inRect2d(c.to(), minBlockX, minBlockZ, maxBlockX, maxBlockZ)) {
-                    existingInRect.add(c);
-                }
-            }
-        }
-
-        ArrayList<StructureConnection> base = new ArrayList<>(existingInRect);
-        base.addAll(primaryEdges);
-        ArrayList<BlockPos> componentPoints = collectComponentPoints(points, existingInRect, primaryEdges);
-
-        List<StructureConnection> bridges = KNNPlanner.connectComponents(
-                componentPoints, base,
-                RoadConstants.DEFAULT_BRIDGE_JOIN_LEN_BLOCKS,
-                RoadConstants.DEFAULT_COMPONENT_MIN_ANGLE_DEG,
-                RoadConstants.DEFAULT_COMPONENT_DEGREE_CAP
-        );
-
-        ArrayList<StructureConnection> incoming = new ArrayList<>(primaryEdges);
-        incoming.addAll(bridges);
-        AtomicReference<List<StructureConnection>> before = new AtomicReference<>();
-        boolean merged = ConnectionListUpdater.update(level, current -> {
-            List<StructureConnection> next = mergeConnections(current, incoming);
-            if (next.size() == current.size()) {
-                return Optional.empty();
-            }
-            before.set(new ArrayList<>(current));
-            current.clear();
-            current.addAll(next);
-            return Optional.of(Boolean.TRUE);
-        }) != null;
-        if (merged) {
-            publishNewConnections(level, before.get(), incoming);
-        }
-        planRoadTerrain(level, minBlockX, minBlockZ, maxBlockX, maxBlockZ, incoming);
     }
 
     private static void collectStructurePointsInto(ServerLevel level, int minBlockX, int minBlockZ, int maxBlockX, int maxBlockZ, List<BlockPos> out, Set<Long> seenPos) {
@@ -360,102 +278,221 @@ public final class RoadPlanningService {
         }
     }
 
-    public static CompletableFuture<Void> initialPlanAsync(ServerLevel level) {
-        if (level == null || !Level.OVERWORLD.equals(level.dimension())) return CompletableFuture.completedFuture(null);
+    private static RegionPlan initialRegion(ServerLevel level) {
         ModConfig cfg = ConfigService.get();
-        int radiusChunks = Math.max(1, cfg.planning().initialPlanRadiusChunks());
+        boolean predicted = cfg.experimental().enabled();
+        var planning = predicted ? cfg.experimental().planning() : cfg.planning();
+        int radiusChunks = Math.max(1, planning.initialPlanRadiusChunks());
         BlockPos spawn = level.getRespawnData().pos();
         int cx = spawn.getX() >> 4;
         int cz = spawn.getZ() >> 4;
-        int minX = (cx - radiusChunks) * 16;
-        int maxX = (cx + radiusChunks) * 16;
-        int minZ = (cz - radiusChunks) * 16;
-        int maxZ = (cz + radiusChunks) * 16;
-        return planRectAsync(level, minX, minZ, maxX, maxZ);
+        int endOffset = predicted ? 1 : 0;
+        RegionPlan plan = RegionPlan.capture((cx - radiusChunks) * 16, (cz - radiusChunks) * 16,
+                (cx + radiusChunks) * 16 - endOffset, (cz + radiusChunks) * 16 - endOffset,
+                cfg, predicted);
+        if (predicted && radiusChunks >= planning.dynamicPlanRadiusChunks()) {
+            return plan.withSeedAnchor(seedAnchor(planning.dynamicPlanRadiusChunks(),
+                    tileSize(planning.dynamicPlanStrideChunks()), cx, cz));
+        }
+        return plan;
     }
 
-    private record PlannedRegionResult(List<StructureConnection> incoming) {}
-
-    public static CompletableFuture<Void> planRectAsync(ServerLevel level, int minBlockX, int minBlockZ, int maxBlockX, int maxBlockZ) {
-        if (level == null || !Level.OVERWORLD.equals(level.dimension())) return CompletableFuture.completedFuture(null);
-        final long epoch = ThreadPoolManager.currentEpoch();
-        final List<StructureConnection> existingSnapshot;
-        {
-            WorldDataProvider prov = WorldDataProvider.getInstance();
-            List<StructureConnection> ex = prov.getStructureConnections(level);
-            existingSnapshot = ex != null ? new ArrayList<>(ex) : new ArrayList<>();
+    public static CompletableFuture<Void> initialPlanAsync(ServerLevel level) {
+        if (level == null || !Level.OVERWORLD.equals(level.dimension())) {
+            return CompletableFuture.completedFuture(null);
         }
-        return ComputeService.supplyAsync(() -> {
-            if (Thread.currentThread().isInterrupted() || !ThreadPoolManager.isEpoch(epoch)) {
-                throw new CancellationException("road planning session ended");
-            }
-            ArrayList<BlockPos> points = new ArrayList<>();
-            HashSet<Long> seenPos = new HashSet<>();
-            collectStructurePointsInto(level, minBlockX, minBlockZ, maxBlockX, maxBlockZ, points, seenPos);
-            for (StructureConnection c : existingSnapshot) {
-                BlockPos f = new BlockPos(c.from().getX(), 0, c.from().getZ());
-                BlockPos t = new BlockPos(c.to().getX(), 0, c.to().getZ());
-                if (inRect2d(f, minBlockX, minBlockZ, maxBlockX, maxBlockZ)) {
-                    long kf = PlanningUtils.pos2dKey(f);
-                    if (seenPos.add(kf)) points.add(f);
-                }
-                if (inRect2d(t, minBlockX, minBlockZ, maxBlockX, maxBlockZ)) {
-                    long kt = PlanningUtils.pos2dKey(t);
-                    if (seenPos.add(kt)) points.add(t);
-                }
-            }
-            if (points.size() < 2) return new PlannedRegionResult(List.of());
+        if (StructureFileStorage.pendingRegions(level).containsKey(INITIAL_REGION)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return enqueueRegion(level, INITIAL_REGION, initialRegion(level));
+    }
 
-            ArrayList<StructureConnection> existingInRect = new ArrayList<>();
-            HashSet<PlannedPathKey> existingEdgeKeys = new HashSet<>();
-            for (StructureConnection c : existingSnapshot) {
-                if (inRect2d(c.from(), minBlockX, minBlockZ, maxBlockX, maxBlockZ) &&
-                        inRect2d(c.to(), minBlockX, minBlockZ, maxBlockX, maxBlockZ)) {
-                    existingInRect.add(c);
-                    existingEdgeKeys.add(PlannedPathKey.of(c));
-                }
-            }
+    public static CompletableFuture<Void> planRectAsync(ServerLevel level, int minBlockX,
+            int minBlockZ, int maxBlockX, int maxBlockZ) {
+        if (level == null || !Level.OVERWORLD.equals(level.dimension())) {
+            return CompletableFuture.completedFuture(null);
+        }
+        ModConfig config = ConfigService.get();
+        var plan = RegionPlan.capture(minBlockX, minBlockZ, maxBlockX, maxBlockZ, config,
+                config.experimental().enabled());
+        return enqueueRegion(level, UUID.randomUUID().toString(), plan);
+    }
 
-            ModConfig cfg0 = ConfigService.get();
-            NetworkPlanner planner = NetworkPlannerFactory.create(cfg0.planning().planningAlgorithm());
-            List<StructureConnection> primaryEdges = planner.plan(points, RoadConstants.DEFAULT_PLAN_MAX_EDGE_LEN_BLOCKS);
-            if (primaryEdges.isEmpty() && existingInRect.isEmpty()) return new PlannedRegionResult(List.of());
+    public static void resumePending(ServerLevel level) {
+        StructureFileStorage.pendingRegions(level).forEach((id, plan) -> submitRegion(level, id, plan));
+    }
 
-            ArrayList<StructureConnection> filteredPrimary = new ArrayList<>();
-            for (StructureConnection c : primaryEdges) {
-                if (!existingEdgeKeys.contains(PlannedPathKey.of(c))) filteredPrimary.add(c);
-            }
+    private static CompletableFuture<Void> enqueueRegion(ServerLevel level, String id, RegionPlan plan) {
+        StructureFileStorage.saveRegion(level, id, plan);
+        try {
+            return submitRegion(level, id, plan);
+        } catch (RuntimeException failure) {
+            StructureFileStorage.saveRegion(level, id, null);
+            throw failure;
+        }
+    }
 
-            ArrayList<StructureConnection> base = new ArrayList<>(existingInRect);
-            base.addAll(filteredPrimary);
-            ArrayList<BlockPos> componentPoints = collectComponentPoints(points, existingInRect, filteredPrimary);
-            List<StructureConnection> bridges = KNNPlanner.connectComponents(
-                    componentPoints, base,
-                    RoadConstants.DEFAULT_BRIDGE_JOIN_LEN_BLOCKS,
-                    RoadConstants.DEFAULT_COMPONENT_MIN_ANGLE_DEG,
-                    RoadConstants.DEFAULT_COMPONENT_DEGREE_CAP
-            );
+    private static CompletableFuture<Void> submitRegion(ServerLevel level, String id, RegionPlan plan) {
+        long epoch = ThreadPoolManager.currentEpoch();
+        var existing = WorldDataProvider.getInstance().getStructureConnections(level);
+        List<StructureConnection> snapshot = existing == null ? List.of() : List.copyOf(existing);
+        var anchor = plan.seedAnchor();
+        PredictionTile location = anchor == null ? null : new PredictionTile(level, anchor.scope(), anchor.tile());
+        if (location != null) PREDICTION_RUNNING.put(location, anchor.center());
+        CompletableFuture<List<StructureConnection>> computed;
+        try {
+            computed = ComputeService.supplyAsync(() -> computeRegion(level, plan, snapshot, epoch,
+                    false, anchor != null && !INITIAL_REGION.equals(id)));
+        } catch (RuntimeException failure) {
+            if (location != null) PREDICTION_RUNNING.remove(location, anchor.center());
+            throw failure;
+        }
+        return computed
+                .thenCompose(edges -> publishIncomingConnections(level, epoch, edges))
+                .whenComplete((ignored, failure) -> {
+                    if (!ThreadPoolManager.isEpoch(epoch)) return;
+                    try {
+                        if (location != null && failure != null) delaySeedRetry(level);
+                        if (cancelled(epoch, failure)) return;
+                        if (failure == null) {
+                            finishRegion(level, id, plan);
+                        } else {
+                            StructureFileStorage.saveRegion(level, id, null);
+                            LOGGER.error("区域道路规划失败 mode={} rect=[{},{} → {},{}]", plan.settings().mode(),
+                                    plan.minX(), plan.minZ(), plan.maxX(), plan.maxZ(), failure);
+                            reportPlanningFailure(level, plan, failure);
+                        }
+                    } finally {
+                        if (location != null) PREDICTION_RUNNING.remove(location, anchor.center());
+                    }
+                });
+    }
 
-            ArrayList<StructureConnection> incoming = new ArrayList<>(filteredPrimary);
-            incoming.addAll(bridges);
-            planRoadTerrain(level, minBlockX, minBlockZ, maxBlockX, maxBlockZ, incoming);
-            if (Thread.currentThread().isInterrupted() || !ThreadPoolManager.isEpoch(epoch)) {
-                throw new CancellationException("road planning session ended");
+    private static void finishRegion(ServerLevel level, String id, RegionPlan plan) {
+        if (plan.seedAnchor() == null) {
+            StructureFileStorage.saveRegion(level, id, null);
+        } else {
+            StructureFileStorage.finishSeedRegion(level, id, plan.seedAnchor(), RoadConstants.MAX_PLANNED_KEYS);
+        }
+    }
+
+    private static boolean cancelled(long epoch, Throwable error) {
+        if (Thread.currentThread().isInterrupted() || !ThreadPoolManager.isEpoch(epoch)) {
+            return true;
+        }
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof CancellationException) {
+                return true;
             }
-            return new PlannedRegionResult(incoming);
-        }).thenCompose((PlannedRegionResult result) -> {
-            if (!ThreadPoolManager.isEpoch(epoch)) {
-                return CompletableFuture.failedFuture(new CancellationException("road planning session ended"));
+        }
+        return false;
+    }
+
+    private static void reportPlanningFailure(ServerLevel level, RegionPlan plan, Throwable error) {
+        if (plan.settings().predicted()) {
+            TerrainSamplingSessions.forMode(level, TerrainSamplingMode.SEED_PREDICTION)
+                    .recordFailure(error);
+        }
+    }
+
+    private static List<StructureConnection> computeRegion(ServerLevel level, RegionPlan plan,
+            List<StructureConnection> existingSnapshot, long epoch, boolean initial, boolean dynamicSeed) {
+        if (cancelled(epoch, null)) {
+            throw new CancellationException("Road planning session ended");
+        }
+        int minBlockX = plan.minX(), minBlockZ = plan.minZ();
+        int maxBlockX = plan.maxX(), maxBlockZ = plan.maxZ();
+        if (plan.settings().predicted() && !dynamicSeed) {
+            SeedRoadPlanning.prepare(level, plan, initial);
+            if (cancelled(epoch, null)) {
+                throw new CancellationException("Road planning session ended");
             }
-            if (result == null || result.incoming().isEmpty()) return CompletableFuture.completedFuture(null);
-            return publishIncomingConnections(level, epoch, result.incoming());
-        });
+        }
+        if (existingSnapshot == null) {
+            existingSnapshot = List.of();
+        }
+        ArrayList<BlockPos> points = new ArrayList<>();
+        HashSet<Long> seenPos = new HashSet<>();
+        collectStructurePointsInto(level, minBlockX, minBlockZ, maxBlockX, maxBlockZ, points, seenPos);
+        for (StructureConnection c : existingSnapshot) {
+            BlockPos f = new BlockPos(c.from().getX(), 0, c.from().getZ());
+            BlockPos t = new BlockPos(c.to().getX(), 0, c.to().getZ());
+            if (inRect2d(f, minBlockX, minBlockZ, maxBlockX, maxBlockZ)) {
+                long kf = PlanningUtils.pos2dKey(f);
+                if (seenPos.add(kf)) points.add(f);
+            }
+            if (inRect2d(t, minBlockX, minBlockZ, maxBlockX, maxBlockZ)) {
+                long kt = PlanningUtils.pos2dKey(t);
+                if (seenPos.add(kt)) points.add(t);
+            }
+        }
+        if (points.size() < 2) return List.of();
+
+        ArrayList<StructureConnection> existingInRect = new ArrayList<>();
+        HashSet<PlannedPathKey> existingEdgeKeys = new HashSet<>();
+        for (StructureConnection c : existingSnapshot) {
+            if (inRect2d(c.from(), minBlockX, minBlockZ, maxBlockX, maxBlockZ) &&
+                    inRect2d(c.to(), minBlockX, minBlockZ, maxBlockX, maxBlockZ)) {
+                existingInRect.add(c);
+                existingEdgeKeys.add(PlannedPathKey.of(c));
+            }
+        }
+
+        NetworkPlanner planner = NetworkPlannerFactory.create(plan.algorithm());
+        List<StructureConnection> primaryEdges = planner.plan(points, RoadConstants.DEFAULT_PLAN_MAX_EDGE_LEN_BLOCKS);
+        if (primaryEdges.isEmpty() && existingInRect.isEmpty()) return List.of();
+
+        ArrayList<StructureConnection> filteredPrimary = new ArrayList<>();
+        for (StructureConnection c : primaryEdges) {
+            if (!existingEdgeKeys.contains(PlannedPathKey.of(c))) filteredPrimary.add(c);
+        }
+
+        ArrayList<StructureConnection> base = new ArrayList<>(existingInRect);
+        base.addAll(filteredPrimary);
+        ArrayList<BlockPos> componentPoints = collectComponentPoints(points, existingInRect, filteredPrimary);
+        List<StructureConnection> bridges = KNNPlanner.connectComponents(
+                componentPoints, base,
+                RoadConstants.DEFAULT_BRIDGE_JOIN_LEN_BLOCKS,
+                RoadConstants.DEFAULT_COMPONENT_MIN_ANGLE_DEG,
+                RoadConstants.DEFAULT_COMPONENT_DEGREE_CAP
+        );
+
+        ArrayList<StructureConnection> incoming = new ArrayList<>(filteredPrimary);
+        incoming.addAll(bridges);
+        incoming.replaceAll(connection -> connection.withSettings(plan.settings()));
+        if (plan.settings().predicted()) {
+            if (dynamicSeed && !incoming.isEmpty()) {
+                prepareDynamicSeedTerrain(level, plan);
+            }
+            return SeedRoadPlanning.search(level, plan, incoming, initial);
+        }
+        planRoadTerrain(level, plan, incoming);
+        if (Thread.currentThread().isInterrupted() || !ThreadPoolManager.isEpoch(epoch)) {
+            throw new CancellationException("road planning session ended");
+        }
+        return incoming;
+    }
+
+    private static void prepareDynamicSeedTerrain(ServerLevel level, RegionPlan plan) {
+        var seed = SeedTerrainService.forLevel(level);
+        int minX = plan.minX(), minZ = plan.minZ(), maxX = plan.maxX(), maxZ = plan.maxZ();
+        if (!seed.hasMissingTerrain(minX, minZ, maxX, maxZ)) return;
+        var activity = beginDynamicPlanningSampling(level, minX, minZ, maxX, maxZ,
+                TerrainSamplingMode.SEED_PREDICTION);
+        try {
+            seed.prepareMissing(minX, minZ, maxX, maxZ).join();
+        } finally {
+            finishDynamicPlanningSampling(level, activity);
+        }
     }
 
     private static CompletableFuture<Void> publishIncomingConnections(ServerLevel level, long epoch,
                                                                        List<StructureConnection> incoming) {
         if (!ThreadPoolManager.isEpoch(epoch)) {
             return CompletableFuture.failedFuture(new CancellationException("road planning session ended"));
+        }
+        if (incoming.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
         }
         var server = level.getServer();
         if (server == null) {
@@ -470,16 +507,7 @@ public final class RoadPlanningService {
                     return;
                 }
                 try {
-                    AtomicReference<List<StructureConnection>> before = new AtomicReference<>();
-                    boolean changed = ConnectionListUpdater.update(level, existing -> {
-                        List<StructureConnection> merged = mergeConnections(existing, snapshot);
-                        if (merged.size() == existing.size()) return Optional.empty();
-                        before.set(new ArrayList<>(existing));
-                        existing.clear();
-                        existing.addAll(merged);
-                        return Optional.of(Boolean.TRUE);
-                    }) != null;
-                    if (changed) publishNewConnections(level, before.get(), snapshot);
+                    commitConnections(level, snapshot);
                     committed.complete(null);
                 } catch (Throwable failure) {
                     committed.completeExceptionally(failure);
@@ -489,6 +517,19 @@ public final class RoadPlanningService {
             committed.completeExceptionally(schedulingFailure);
         }
         return committed;
+    }
+
+    private static void commitConnections(ServerLevel level, List<StructureConnection> snapshot) {
+        AtomicReference<List<StructureConnection>> before = new AtomicReference<>();
+        boolean changed = ConnectionListUpdater.update(level, existing -> {
+            List<StructureConnection> merged = mergeConnections(existing, snapshot);
+            if (merged.size() == existing.size()) return Optional.empty();
+            before.set(new ArrayList<>(existing));
+            existing.clear();
+            existing.addAll(merged);
+            return Optional.of(Boolean.TRUE);
+        }) != null;
+        if (changed) publishNewConnections(level, before.get(), snapshot);
     }
 
     private static List<StructureConnection> mergeConnections(List<StructureConnection> existing, List<StructureConnection> incoming) {
@@ -501,7 +542,7 @@ public final class RoadPlanningService {
         }
         for (StructureConnection c : incoming) {
             if (seen.add(PlannedPathKey.of(c))) {
-                out.add(new StructureConnection(c.from(), c.to(), ConnectionStatus.PLANNED));
+                out.add(c);
             }
         }
         return out;
@@ -522,31 +563,26 @@ public final class RoadPlanningService {
         for (StructureConnection connection : incoming) {
             if (connection == null) continue;
             if (existingKeys.add(PlannedPathKey.of(connection))) {
-                MapPatchService.publishConnection(level,
-                        new StructureConnection(connection.from(), connection.to(), ConnectionStatus.PLANNED));
+                MapPatchService.publishConnection(level, connection);
             }
         }
     }
 
-    private static void planRoadTerrain(ServerLevel level,
-                                        int minBlockX,
-                                        int minBlockZ,
-                                        int maxBlockX,
-                                        int maxBlockZ,
+    private static void planRoadTerrain(ServerLevel level, RegionPlan plan,
                                         List<StructureConnection> connections) {
-        if (level == null || connections == null || connections.isEmpty()) return;
-        ModConfig config = ConfigService.get();
-        TerrainSamplingMode mode = config.planning().terrainSamplingMode();
+        if (connections.isEmpty()) return;
+        var costs = plan.settings().generation().pathfinding();
+        TerrainSamplingMode mode = plan.settings().mode();
         if (mode == null || mode == TerrainSamplingMode.LEGACY_DIRECT) {
             return;
         }
         RoadTerrainPlanningPort.Request request = new RoadTerrainPlanningPort.Request(
                 level,
-                new RoadTerrainPlanningPort.Bounds(minBlockX, minBlockZ, maxBlockX, maxBlockZ),
+                new RoadTerrainPlanningPort.Bounds(plan.minX(), plan.minZ(), plan.maxX(), plan.maxZ()),
                 connections,
-                config.pathfindingCost());
-        RoadTerrainPlanningPort.Result result = TERRAIN_PLANNING.plan(request);
-        PlannedPathCache.register(level, result.mode(), config.pathfindingCost(), result.paths());
+                costs);
+        RoadTerrainPlanningPort.Result result = TERRAIN_PLANNING.plan(request, TerrainSamplingSessions.forMode(level, mode));
+        PlannedPathCache.register(level, result.mode(), costs, result.paths());
         if (RawPathDebugService.enabled() && result.mode() == TerrainSamplingMode.FULL_REGION) {
             result.paths().forEach((connection, path) ->
                     RawPathDebugService.captureSearch(level, connection, result.mode(), path));
@@ -599,11 +635,19 @@ public final class RoadPlanningService {
     }
 
     public static Set<Long> getPlannedTiles(ServerLevel level) {
+        if (ConfigService.get().experimental().enabled()) {
+            return getPlannedTileCenters(level).keySet();
+        }
         Set<Long> s = WorldDataProvider.getInstance().getPlannedTileKeys(level);
         return s == null ? Set.of() : Set.copyOf(s);
     }
 
     public static Map<Long, Long> getPlannedTileCenters(ServerLevel level) {
+        if (ConfigService.get().experimental().enabled()) {
+            int radius = getDynamicPlanRadiusChunks();
+            int stride = getStrideTileSizeChunks();
+            return StructureFileStorage.getSeedPlanningCenters(level, RegionPlan.SeedAnchor.scope(radius, stride));
+        }
         Map<Long, Long> m = WorldDataProvider.getInstance().getPlannedTileCenters(level);
         if (m == null || m.isEmpty()) return Map.of();
         return Map.copyOf(m);
@@ -611,21 +655,21 @@ public final class RoadPlanningService {
 
     public static int getStrideTileSizeChunks() {
         ModConfig cfg = ConfigService.get();
-        int stride = Math.max(1, cfg.planning().dynamicPlanStrideChunks());
-        return Math.max(RoadConstants.PLAN_TILE_MIN, Math.min(RoadConstants.PLAN_TILE_MAX, stride));
+        int stride = Math.max(1, cfg.activePlanning().dynamicPlanStrideChunks());
+        return tileSize(stride);
     }
 
     public static int getDynamicPlanRadiusChunks() {
         ModConfig cfg = ConfigService.get();
-        return Math.max(1, cfg.planning().dynamicPlanRadiusChunks());
+        return Math.max(1, cfg.activePlanning().dynamicPlanRadiusChunks());
     }
 
     public static void resetAll() {
-        TERRAIN_REPAIR_TILES.clear();
         ROAD_BACKFILL_PLAN_TILES.clear();
+        PREDICTION_RUNNING.clear();
+        PREDICTION_RETRY_AFTER.clear();
         PLANNING_TILES.clear();
         AutomaticPlanningSamplingActivities.clearAll();
     }
 
-    private record TerrainRepairKey(long tileKey, MapTileLayer layer) {}
 }

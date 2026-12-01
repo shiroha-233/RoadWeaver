@@ -33,6 +33,14 @@ sourceSets {
 	}
 }
 
+tasks.named('processResources') {
+	from rootProject.file('NOTICE')
+}
+
+tasks.named('sourcesJar') {
+	from rootProject.file('NOTICE')
+}
+
 // 迁移期辅助任务：把编译类路径写入文件，供直接调用 javac 快速迭代使用。
 tasks.register('dumpClasspath') {
 	notCompatibleWithConfigurationCache('导出路径时直接解析配置')

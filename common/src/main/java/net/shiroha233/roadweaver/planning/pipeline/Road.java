@@ -5,6 +5,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.state.BlockState;
 import net.shiroha233.roadweaver.config.PresetService;
+import net.shiroha233.roadweaver.config.sub.TerrainSamplingMode;
+import net.shiroha233.roadweaver.terrain.prediction.SeedTerrainService;
 import net.shiroha233.roadweaver.config.sub.RoadGenerationConfig;
 import net.shiroha233.roadweaver.core.model.RoadData;
 import net.shiroha233.roadweaver.core.model.RoadSegmentPlacement;
@@ -67,20 +69,40 @@ public final class Road {
         
         TerrainSamplingCache cache = new TerrainSamplingCache();
         PathTerrainField terrain = null;
-        Optional<List<BlockPos>> planned = PlannedPathCache.find(
-                level,
-                connection,
-                TerrainSamplingSessions.forLevel(level).effectiveMode(),
-                genConfig.pathfinding());
+        TerrainSamplingMode mode = connection.settings() == null
+                ? TerrainSamplingSessions.forLevel(level).configuredMode() : connection.settings().mode();
+        boolean predicted = mode == TerrainSamplingMode.SEED_PREDICTION;
+        TerrainSamplingSession session = predicted ? null : TerrainSamplingSessions.forMode(level, mode);
+        TerrainSamplingMode effective = predicted ? mode : session.effectiveMode();
         try {
+            Optional<List<BlockPos>> planned = PlannedPathCache.find(
+                    level, connection, effective, genConfig.pathfinding());
             PathCalculationResult pathResult;
-            if (planned.isPresent()) {
+            if (predicted) {
+                var service = SeedTerrainService.forLevel(level);
+                var raw = planned.orElseGet(() -> {
+                    int margin = RoadPathCalculator.searchMargin(rawStart, rawEnd);
+                    int minX = Math.min(rawStart.getX(), rawEnd.getX()) - margin;
+                    int minZ = Math.min(rawStart.getZ(), rawEnd.getZ()) - margin;
+                    int maxX = Math.max(rawStart.getX(), rawEnd.getX()) + margin;
+                    int maxZ = Math.max(rawStart.getZ(), rawEnd.getZ()) + margin;
+                    service.prepareMissing(minX, minZ, maxX, maxZ).join();
+                    return RawPathSearch.findPredicted(level, connection, genConfig.pathfinding(), cache,
+                            service.field(minX, minZ, maxX, maxZ), false);
+                });
+                if (raw == null || raw.isEmpty()) {
+                    throw new IllegalStateException("Seed terrain path search exhausted its budget or bounds");
+                }
+                terrain = service.field(Integer.MIN_VALUE, Integer.MIN_VALUE,
+                        Integer.MAX_VALUE, Integer.MAX_VALUE);
+                pathResult = RoadPathCalculator.fromPrediction(raw, width, level, cache, terrain,
+                        genConfig.bridgeMinWaterDepth());
+            } else if (planned.isPresent()) {
                 pathResult = RoadPathCalculator.calculateFromPlannedPath(
-                        planned.get(), width, level, cache, connection,
-                        TerrainSamplingSessions.forLevel(level).effectiveMode());
+                        planned.get(), width, level, cache, connection, effective);
             } else {
                 pathResult = RoadPathCalculator.calculateAStarRoadPathDetailed(
-                        rawStart, rawEnd, width, level, maxSteps, cache, genConfig);
+                        rawStart, rawEnd, width, level, maxSteps, cache, genConfig, session);
             }
 
             List<RoadSegmentPlacement> rawSegments = pathResult.segments();

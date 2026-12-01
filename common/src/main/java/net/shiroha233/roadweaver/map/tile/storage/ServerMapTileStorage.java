@@ -47,7 +47,7 @@ public final class ServerMapTileStorage {
                                       int minBlockZ,
                                       int maxBlockX,
                                       int maxBlockZ) {
-        return hasCoverage(ServerMapTilePathResolver.dimensionRoot(level), layer, coord,
+        return hasCoverage(path(level, layer, coord), coord,
                 minBlockX, minBlockZ, maxBlockX, maxBlockZ);
     }
 
@@ -58,7 +58,12 @@ public final class ServerMapTileStorage {
                                       int minBlockZ,
                                       int maxBlockX,
                                       int maxBlockZ) {
-        Path path = path(dimensionRoot, layer, coord);
+        return hasCoverage(path(dimensionRoot, layer, coord), coord, minBlockX, minBlockZ,
+                maxBlockX, maxBlockZ);
+    }
+
+    private static boolean hasCoverage(Path path, MapTileCoord coord, int minBlockX, int minBlockZ,
+                                       int maxBlockX, int maxBlockZ) {
         if (!Files.exists(path)) return false;
         try {
             BufferedImage image = ImageIO.read(path.toFile());

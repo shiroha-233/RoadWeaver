@@ -28,7 +28,14 @@ public final class RoadTerrainPlanningPipeline {
 
     public RoadTerrainPlanningPort.Result plan(RoadTerrainPlanningPort.Request request) {
         Objects.requireNonNull(request, "request");
-        TerrainSamplingSession session = TerrainSamplingSessions.forLevel(request.level());
+        return plan(request, TerrainSamplingSessions.forLevel(request.level()));
+    }
+
+    public RoadTerrainPlanningPort.Result plan(RoadTerrainPlanningPort.Request request,
+                                               TerrainSamplingSession session) {
+        if (session.configuredMode() == TerrainSamplingMode.SEED_PREDICTION) {
+            throw new IllegalArgumentException("Seed prediction requires the independent terrain service");
+        }
         if (session.effectiveMode() == TerrainSamplingMode.LEGACY_DIRECT) {
             return legacyDirect.plan(request);
         }

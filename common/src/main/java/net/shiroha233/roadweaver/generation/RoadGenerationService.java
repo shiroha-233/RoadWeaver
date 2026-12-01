@@ -5,7 +5,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
 import net.shiroha233.roadweaver.config.ConfigService;
-import net.shiroha233.roadweaver.config.ModConfig;
+import net.shiroha233.roadweaver.config.RoadTaskSettings;
 import net.shiroha233.roadweaver.config.sub.RoadGenerationConfig;
 import net.shiroha233.roadweaver.core.model.ConnectionStatus;
 import net.shiroha233.roadweaver.core.model.PlannedPathKey;
@@ -17,6 +17,7 @@ import net.shiroha233.roadweaver.persistence.WorldDataProvider;
 import net.shiroha233.roadweaver.planning.RoadPlanningService;
 import net.shiroha233.roadweaver.planning.path.PlannedPathCache;
 import net.shiroha233.roadweaver.planning.pipeline.Road;
+import net.shiroha233.roadweaver.planning.pipeline.TerrainSamplingSessions;
 import net.shiroha233.roadweaver.postprocess.RoadSnapService;
 import net.shiroha233.roadweaver.runtime.ThreadPoolManager;
 import net.shiroha233.roadweaver.terrain.coarse.CoarseTerrainTileCache;
@@ -136,21 +137,23 @@ public final class RoadGenerationService {
 
     public static boolean generateTask(ServerLevel level, StructureConnection conn) {
         if (level == null || conn == null || !Level.OVERWORLD.equals(level.dimension())) return false;
+        RoadTaskSettings settings = conn.settings() != null ? conn.settings()
+                : RoadTaskSettings.capture(ConfigService.get(), false);
         try {
             if (Thread.currentThread().isInterrupted()) return false;
-
-            if (Thread.currentThread().isInterrupted()) return false;
-            ModConfig modCfg = ConfigService.get();
-            if (!modCfg.roadAppearance().roadsEnabled()) {
+            if (!settings.roadsEnabled()) {
                 PlannedPathCache.discard(level, conn);
                 return true;
             }
 
-            RoadGenerationConfig genCfg = modCfg.resolvedRoadGeneration();
-            RoadData generated = new Road(level, conn, genCfg)
-                    .generateRoad(modCfg.pathfindingCost().aStarMaxSteps());
+            RoadGenerationConfig genCfg = settings.generation();
+            RoadData generated = new Road(level, conn.withSettings(settings), genCfg)
+                    .generateRoad(genCfg.pathfinding().aStarMaxSteps());
             return generated != null;
         } catch (Throwable t) {
+            if (settings.predicted() && !Thread.currentThread().isInterrupted()) {
+                TerrainSamplingSessions.forMode(level, settings.mode()).recordFailure(t);
+            }
             LOGGER.warn("道路生成失败: {} -> {}", conn.from(), conn.to(), t);
             return false;
         }
