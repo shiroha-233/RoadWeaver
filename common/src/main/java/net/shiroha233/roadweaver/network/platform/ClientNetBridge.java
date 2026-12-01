@@ -21,6 +21,12 @@ public final class ClientNetBridge {
     throw new AssertionError();
   }
 
+  /** 向支持结构传送的当前服务端发送请求。 */
+  @ExpectPlatform
+  public static boolean requestAtlasTeleport(AtlasPackets.TeleportRequest request) {
+    throw new AssertionError();
+  }
+
     @ExpectPlatform
     public static void requestAtlasCoverage(AtlasPackets.CoverageRequest request) {
         throw new AssertionError();

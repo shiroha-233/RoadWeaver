@@ -1,6 +1,8 @@
 package net.shiroha233.roadweaver.network.neoforge;
 
 import java.util.concurrent.CompletableFuture;
+import net.minecraft.client.Minecraft;
+import net.minecraft.network.ConnectionProtocol;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
@@ -11,12 +13,14 @@ import net.neoforged.neoforge.client.network.ClientPacketDistributor;
 import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
+import net.neoforged.neoforge.network.registration.NetworkRegistry;
 import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 import net.shiroha233.roadweaver.RoadWeaver;
 import net.shiroha233.roadweaver.client.atlas.AtlasScreen;
 import net.shiroha233.roadweaver.client.debug.RawPathDebugOverlay;
 import net.shiroha233.roadweaver.client.map.ClientMapAccessGuard;
 import net.shiroha233.roadweaver.map.atlas.AtlasRequests;
+import net.shiroha233.roadweaver.map.atlas.AtlasTeleports;
 import net.shiroha233.roadweaver.map.permission.MapAccessService;
 import net.shiroha233.roadweaver.network.payload.AtlasPackets;
 import net.shiroha233.roadweaver.network.payload.RawPathDebugPayloads;
@@ -55,6 +59,16 @@ public final class MapNetwork {
         ctx.enqueueWork(() -> AtlasScreen.receive(p)));
     registrar.playToClient(AtlasPackets.Access.TYPE, AtlasPackets.Access.CODEC, (p, ctx) ->
         ctx.enqueueWork(() -> ClientMapAccessGuard.applyServerState(p.allowed())));
+    final PayloadRegistrar teleport = registrar.optional();
+    teleport.playToServer(AtlasPackets.TeleportRequest.TYPE, AtlasPackets.TeleportRequest.CODEC,
+        (p, ctx) -> ctx.enqueueWork(() -> {
+          if (ctx.player() instanceof ServerPlayer player
+              && ctx.listener().hasChannel(AtlasPackets.TeleportResult.TYPE)) {
+            AtlasTeleports.accept(player, p, reply -> PacketDistributor.sendToPlayer(player, reply));
+          }
+        }));
+    teleport.playToClient(AtlasPackets.TeleportResult.TYPE, AtlasPackets.TeleportResult.CODEC,
+        (p, ctx) -> ctx.enqueueWork(() -> AtlasScreen.receive(p)));
     registrar.playToServer(RawPathDebugPayloads.REQUEST, RawPathDebugPayloads.Request.CODEC, MapNetwork::handleRawPathRequest);
     registrar.playToClient(RawPathDebugPayloads.RESPONSE, RawPathDebugPayloads.Response.CODEC, MapNetwork::handleRawPathResponse);
   }
@@ -64,6 +78,17 @@ public final class MapNetwork {
   /** 将取消通知发给当前服务端。 */
   public static void cancelAtlas(AtlasPackets.Cancel request) {
     ClientPacketDistributor.sendToServer(request);
+  }
+
+  /** 发送结构传送请求并报告当前服务端是否支持。 */
+  public static boolean requestAtlasTeleport(AtlasPackets.TeleportRequest request) {
+    final var listener = Minecraft.getInstance().getConnection();
+    if (listener == null || !NetworkRegistry.hasChannel(listener.getConnection(),
+        ConnectionProtocol.PLAY, AtlasPackets.TeleportRequest.TYPE.id())) {
+      return false;
+    }
+    ClientPacketDistributor.sendToServer(request);
+    return true;
   }
 
   public static void requestAtlasCoverage(AtlasPackets.CoverageRequest request) { ClientPacketDistributor.sendToServer(request); }

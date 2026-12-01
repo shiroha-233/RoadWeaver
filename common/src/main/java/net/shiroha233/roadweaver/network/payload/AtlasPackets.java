@@ -8,7 +8,7 @@ import net.shiroha233.roadweaver.map.atlas.AtlasCoverage;
 import net.shiroha233.roadweaver.map.atlas.AtlasLod;
 import net.shiroha233.roadweaver.map.atlas.AtlasTile;
 
-/** 有界的只读地图请求、压缩回包分片与权限同步。 */
+/** 地图请求、压缩回包分片、权限同步与传送。 */
 public final class AtlasPackets {
   public static final int PART = 48 * 1024;
   public static final int MAX_PARTS = 128;
@@ -111,6 +111,51 @@ public final class AtlasPackets {
     public static final StreamCodec<FriendlyByteBuf, Access> CODEC =
         StreamCodec.of((b, p) -> b.writeBoolean(p.allowed), b -> new Access(b.readBoolean()));
     @Override public Type<Access> type() { return TYPE; }
+  }
+
+  /** 请求传送到结构图标的水平坐标。 */
+  public record TeleportRequest(int seq, int x, int z) implements CustomPacketPayload {
+    public static final Type<TeleportRequest> TYPE = id("atlas_teleport_request");
+    public static final StreamCodec<FriendlyByteBuf, TeleportRequest> CODEC =
+        StreamCodec.of((buf, request) -> {
+          buf.writeInt(request.seq);
+          buf.writeInt(request.x);
+          buf.writeInt(request.z);
+        }, buf -> new TeleportRequest(buf.readInt(), buf.readInt(), buf.readInt()));
+
+    @Override
+    public Type<TeleportRequest> type() {
+      return TYPE;
+    }
+  }
+
+  /** 服务端处理结构传送的结果。 */
+  public enum TeleportStatus {
+    SUCCESS, DENIED, INVALID_TARGET, LOAD_FAILED, UNSAFE_LANDING, BUSY, UNAVAILABLE
+  }
+
+  /** 返回传送状态，成功时附带实际到达的方块坐标。 */
+  public record TeleportResult(int seq, TeleportStatus status, int x, int y, int z)
+      implements CustomPacketPayload {
+    public static final Type<TeleportResult> TYPE = id("atlas_teleport_result");
+    public static final StreamCodec<FriendlyByteBuf, TeleportResult> CODEC =
+        StreamCodec.of((buf, result) -> {
+          buf.writeInt(result.seq);
+          buf.writeEnum(result.status);
+          buf.writeInt(result.x);
+          buf.writeInt(result.y);
+          buf.writeInt(result.z);
+        }, buf -> new TeleportResult(buf.readInt(), buf.readEnum(TeleportStatus.class),
+            buf.readInt(), buf.readInt(), buf.readInt()));
+
+    public TeleportResult(int seq, TeleportStatus status) {
+      this(seq, status, 0, 0, 0);
+    }
+
+    @Override
+    public Type<TeleportResult> type() {
+      return TYPE;
+    }
   }
 
   private AtlasPackets() {}

@@ -12,6 +12,7 @@ import net.shiroha233.roadweaver.client.atlas.AtlasScreen;
 import net.shiroha233.roadweaver.client.debug.RawPathDebugOverlay;
 import net.shiroha233.roadweaver.client.map.ClientMapAccessGuard;
 import net.shiroha233.roadweaver.map.atlas.AtlasRequests;
+import net.shiroha233.roadweaver.map.atlas.AtlasTeleports;
 import net.shiroha233.roadweaver.map.permission.MapAccessService;
 import net.shiroha233.roadweaver.network.payload.AtlasPackets;
 import net.shiroha233.roadweaver.network.payload.RawPathDebugPayloads;
@@ -33,6 +34,10 @@ public final class MapNetwork {
     PayloadTypeRegistry.serverboundPlay().register(AtlasPackets.CoverageRequest.TYPE, AtlasPackets.CoverageRequest.CODEC);
     PayloadTypeRegistry.clientboundPlay().register(AtlasPackets.Coverage.TYPE, AtlasPackets.Coverage.CODEC);
     PayloadTypeRegistry.clientboundPlay().register(AtlasPackets.Access.TYPE, AtlasPackets.Access.CODEC);
+    PayloadTypeRegistry.serverboundPlay().register(
+        AtlasPackets.TeleportRequest.TYPE, AtlasPackets.TeleportRequest.CODEC);
+    PayloadTypeRegistry.clientboundPlay().register(
+        AtlasPackets.TeleportResult.TYPE, AtlasPackets.TeleportResult.CODEC);
     PayloadTypeRegistry.serverboundPlay().register(RawPathDebugPayloads.REQUEST, RawPathDebugPayloads.Request.CODEC);
     PayloadTypeRegistry.clientboundPlay().register(RawPathDebugPayloads.RESPONSE, RawPathDebugPayloads.Response.CODEC);
     registered = true;
@@ -49,6 +54,13 @@ public final class MapNetwork {
     ServerPlayNetworking.registerGlobalReceiver(AtlasPackets.CoverageRequest.TYPE, (p, ctx) ->
         ctx.server().execute(() -> AtlasRequests.acceptCoverage(ctx.player(), p,
             reply -> ServerPlayNetworking.send(ctx.player(), reply))));
+    ServerPlayNetworking.registerGlobalReceiver(AtlasPackets.TeleportRequest.TYPE, (p, ctx) ->
+        ctx.server().execute(() -> {
+          final ServerPlayer player = ctx.player();
+          if (ServerPlayNetworking.canSend(player, AtlasPackets.TeleportResult.TYPE)) {
+            AtlasTeleports.accept(player, p, reply -> ServerPlayNetworking.send(player, reply));
+          }
+        }));
   }
 
   public static void registerClientReceivers() {
@@ -59,6 +71,8 @@ public final class MapNetwork {
         ctx.client().execute(() -> AtlasScreen.receive(p)));
     ClientPlayNetworking.registerGlobalReceiver(AtlasPackets.Access.TYPE, (p, ctx) ->
         ctx.client().execute(() -> ClientMapAccessGuard.applyServerState(p.allowed())));
+    ClientPlayNetworking.registerGlobalReceiver(AtlasPackets.TeleportResult.TYPE, (p, ctx) ->
+        ctx.client().execute(() -> AtlasScreen.receive(p)));
     ClientPlayNetworking.registerGlobalReceiver(RawPathDebugPayloads.RESPONSE, (p, ctx) ->
         ctx.client().execute(() -> RawPathDebugOverlay.accept(p)));
   }
@@ -70,6 +84,15 @@ public final class MapNetwork {
     if (ClientPlayNetworking.canSend(AtlasPackets.Cancel.TYPE)) {
       ClientPlayNetworking.send(request);
     }
+  }
+
+  /** 发送结构传送请求并报告当前服务端是否支持。 */
+  public static boolean requestAtlasTeleport(AtlasPackets.TeleportRequest request) {
+    if (!ClientPlayNetworking.canSend(AtlasPackets.TeleportRequest.TYPE)) {
+      return false;
+    }
+    ClientPlayNetworking.send(request);
+    return true;
   }
 
   public static void requestAtlasCoverage(AtlasPackets.CoverageRequest request) { ClientPlayNetworking.send(request); }

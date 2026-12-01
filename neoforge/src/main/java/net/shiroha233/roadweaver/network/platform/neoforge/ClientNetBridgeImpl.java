@@ -16,6 +16,11 @@ public final class ClientNetBridgeImpl {
     MapNetwork.cancelAtlas(request);
   }
 
+  /** 向支持结构传送的当前服务端发送请求。 */
+  public static boolean requestAtlasTeleport(AtlasPackets.TeleportRequest request) {
+    return MapNetwork.requestAtlasTeleport(request);
+  }
+
     public static void requestAtlasCoverage(AtlasPackets.CoverageRequest request) {
         MapNetwork.requestAtlasCoverage(request);
     }

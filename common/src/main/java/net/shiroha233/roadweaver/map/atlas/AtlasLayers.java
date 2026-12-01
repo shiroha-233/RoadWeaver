@@ -81,6 +81,19 @@ final class AtlasLayers {
     }, (line, drape) -> addSegment(tile, line, drape));
   }
 
+  static boolean hasVisibleMarker(AtlasWorld world, UUID player, BlockPos target) {
+    final var structures = StructureFileStorage.getStructureSnapshot(world.level());
+    for (StructureInfo info : structures.locations().structureInfos()) {
+      if (info != null && info.pos() != null && info.pos().getX() == target.getX()
+          && info.pos().getZ() == target.getZ() && AtlasTile.Marker.showsIcon(info.structureId())) {
+        final var visibility = new Visibility(structures.sources(),
+            (x, z) -> world.permitsSurface(player, x, z));
+        return visibility.endpoint(PlanningUtils.pos2dKey(target));
+      }
+    }
+    return false;
+  }
+
   private static void overlays(AtlasWorld world, UUID player, int minX, int minZ, int size,
       BiConsumer<StructureInfo, Integer> marker, BiConsumer<AtlasTile.Line, Boolean> segment) {
     var level = world.level();

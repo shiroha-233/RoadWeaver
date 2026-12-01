@@ -19,9 +19,32 @@ import net.shiroha233.roadweaver.network.payload.AtlasPackets.Cancel;
 import net.shiroha233.roadweaver.network.payload.AtlasPackets.Coverage;
 import net.shiroha233.roadweaver.network.payload.AtlasPackets.Part;
 import net.shiroha233.roadweaver.network.payload.AtlasPackets.Request;
+import net.shiroha233.roadweaver.network.payload.AtlasPackets.TeleportRequest;
+import net.shiroha233.roadweaver.network.payload.AtlasPackets.TeleportResult;
+import net.shiroha233.roadweaver.network.payload.AtlasPackets.TeleportStatus;
 import org.junit.jupiter.api.Test;
 
 class AtlasPacketsTest {
+  @Test
+  void teleportCodecsKeepTheRequestAndServerResult() {
+    final var request = new TeleportRequest(31, -2000, 143);
+    final var buffer = new FriendlyByteBuf(Unpooled.buffer());
+    try {
+      TeleportRequest.CODEC.encode(buffer, request);
+      assertEquals(request, TeleportRequest.CODEC.decode(buffer));
+      for (TeleportStatus status : TeleportStatus.values()) {
+        final var result = status == TeleportStatus.SUCCESS
+            ? new TeleportResult(request.seq(), status, request.x(), -16, request.z())
+            : new TeleportResult(request.seq(), status);
+        TeleportResult.CODEC.encode(buffer, result);
+        assertEquals(result, TeleportResult.CODEC.decode(buffer));
+      }
+      assertFalse(buffer.isReadable());
+    } finally {
+      buffer.release();
+    }
+  }
+
   @Test void tileVersionsSurviveTheRequestAndFragmentCodecs() {
     var key = new AtlasTile.Key(-2, 3, AtlasLod.EIGHT, true);
     var request = new Request(12, key, 4_000_000_000L);

@@ -204,11 +204,13 @@ class AtlasSceneTest {
       int height = dimensions[1];
       var camera = new AtlasCamera();
       camera.resize(width, height);
-      assertEquals(1536, camera.viewSpan(width, height), 1e-7);
+      assertEquals(384, camera.viewSpan(width, height), 1e-7);
+      assertEquals(AtlasLod.FULL, camera.currentLod(AtlasLod.FOUR, width, height));
       double sx = width * .5;
       double sy = height * .5;
-      assertEquals(AtlasLod.FOUR, camera.currentLod(AtlasLod.FOUR, width, height));
-      camera.zoom(4, sx, sy, 0, width, height);
+      camera.zoom(-4, sx, sy, 0, width, height);
+      assertEquals(AtlasLod.FOUR, camera.currentLod(AtlasLod.FULL, width, height));
+      camera.zoom(1.5, sx, sy, 0, width, height);
       assertTrue(camera.viewSpan(width, height) > 640);
       assertEquals(AtlasLod.FULL, camera.currentLod(AtlasLod.FOUR, width, height));
       camera.zoom(-100, sx, sy, 0, width, height);

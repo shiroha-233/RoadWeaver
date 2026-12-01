@@ -7,7 +7,7 @@ import org.joml.Matrix4f;
 /** 两种视图共用的正交相机，使用相对瓦片坐标避免远处抖动。 */
 public final class AtlasCamera {
   static final double MIN_PITCH = Math.toRadians(25);
-  private static final double OPEN_VIEW_BLOCKS = 1536;
+  private static final double OPEN_VIEW_BLOCKS = 384;
   private static final double WIDEST_VIEW_BLOCKS = 12_288;
   private static final double MAX_SCALE = 26;
   private static final long FINE_ZOOM_DELAY = 120_000_000L;

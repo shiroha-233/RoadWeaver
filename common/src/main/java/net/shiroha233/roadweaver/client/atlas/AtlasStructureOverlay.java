@@ -9,7 +9,6 @@ import net.shiroha233.roadweaver.map.atlas.AtlasTile;
 
 /** 共用两种视图的结构图标布局与点选范围。 */
 final class AtlasStructureOverlay {
-  private static final String SPAWN_CABIN_ID = "roadweaver:spawn_cabin";
   private static final int ICON_PADDING = 1;
 
   private final AtlasCamera camera;
@@ -56,7 +55,7 @@ final class AtlasStructureOverlay {
   }
 
   private void place(AtlasTile.Marker marker) {
-    if (SPAWN_CABIN_ID.equals(marker.name())) {
+    if (!AtlasTile.Marker.showsIcon(marker.name())) {
       return;
     }
     int x = (int) Math.round(camera.screenX(marker.x(), marker.z(), width)) - size / 2;

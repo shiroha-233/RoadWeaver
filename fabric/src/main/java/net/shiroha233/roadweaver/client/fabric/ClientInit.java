@@ -27,11 +27,13 @@ public class ClientInit implements ClientModInitializer {
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             RawPathDebugOverlay.reset();
             ClientMapAccessGuard.reset();
+            client.execute(() -> AtlasScreen.resetTeleport(client));
         });
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             RawPathDebugOverlay.reset();
             ClientMapAccessGuard.reset();
+            client.execute(() -> AtlasScreen.resetTeleport(client));
         });
 
         KeyMapping.Category keyCategory = KeyMapping.Category.register(
@@ -63,3 +65,4 @@ public class ClientInit implements ClientModInitializer {
         });
     }
 }
+

@@ -93,7 +93,12 @@ public final class AtlasTile {
     }
   }
 
-  public record Marker(int x, int y, int z, String name, String status) {}
+  /** 地图上结构的位置与显示信息。 */
+  public record Marker(int x, int y, int z, String name, String status) {
+    public static boolean showsIcon(String name) {
+      return !"roadweaver:spawn_cabin".equals(name);
+    }
+  }
   public record Line(int x, int y, int z, int bx, int by, int bz, int width, String kind,
                      float distance, float endDistance) {}
 

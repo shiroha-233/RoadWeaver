@@ -27,6 +27,13 @@
   "gui.roadweaver.atlas.planned": "Planned",
   "gui.roadweaver.atlas.manual": "Recorded",
   "gui.roadweaver.atlas.predicted": "Predicted",
+  "gui.roadweaver.atlas.structure_menu_hint": "Right-click for actions",
+  "gui.roadweaver.atlas.teleport_pending": "Teleporting…",
+  "gui.roadweaver.atlas.teleport_busy": "A previous teleport is still in progress",
+  "gui.roadweaver.atlas.teleport_unavailable": "Teleport is unavailable",
+  "gui.roadweaver.atlas.teleport_invalid_target": "Structure is no longer available",
+  "gui.roadweaver.atlas.teleport_load_failed": "Could not load the destination",
+  "gui.roadweaver.atlas.teleport_unsafe_landing": "No safe landing at the destination",
   "gui.roadweaver.initgen.stage.seed_sampling": "Predicting terrain from the seed",
   "gui.roadweaver.initgen.stage.seed_pathing": "Searching roads on predicted terrain",
   "gui.roadweaver.seed_prediction.failure": "Terrain prediction failed: %s",
@@ -385,3 +392,4 @@
   "config.roadweaver.loading_progress_debug_enabled": "Loading Screen Debug Details",
   "config.roadweaver.loading_progress_debug_enabled.tooltip": "Show extra backend, tile and throughput diagnostics below the loading screen progress bar. Off by default; holding Shift while loading also reveals them temporarily."
 }
+

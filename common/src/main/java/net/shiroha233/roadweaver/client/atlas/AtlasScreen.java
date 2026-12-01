@@ -5,6 +5,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.CycleButton;
+import net.minecraft.client.gui.components.toasts.SystemToast;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
@@ -19,20 +20,33 @@ import net.shiroha233.roadweaver.client.map.ClientMapAccessGuard;
 import net.shiroha233.roadweaver.client.map.RevocableMapScreen;
 import net.shiroha233.roadweaver.map.atlas.AtlasTile;
 import net.shiroha233.roadweaver.network.payload.AtlasPackets;
+import net.shiroha233.roadweaver.network.platform.ClientNetBridge;
 
-/** 主世界的只读沙盘和俯视地图。 */
+/** 主世界的沙盘、俯视地图与结构传送交互。 */
 public final class AtlasScreen extends Screen implements RevocableMapScreen {
-  private static final Identifier SETTINGS_BACKGROUND =
+  private static final Identifier POPUP_BACKGROUND =
       Identifier.withDefaultNamespace("popup/background");
   private static final Component SETTINGS_TITLE = tr("settings");
   private static final Component HINT_3D = tr("hint3d");
   private static final Component HINT_2D = tr("hint2d");
+  private static final Component TELEPORT_TITLE =
+      Component.translatable("gui.roadweaver.map.panel.details.teleport");
+  private static final Component STRUCTURE_MENU_HINT = tr("structure_menu_hint");
+  private static final Component TELEPORT_HERE =
+      Component.translatable("gui.roadweaver.map.menu.teleport");
+  private static final Component TELEPORT_PENDING = tr("teleport_pending");
   private static final int MIN_BUTTON_WIDTH = 46;
   private static final int BUTTON_HEIGHT = 20;
   private static final int BUTTON_GAP = 4;
   private static final int FOOTER_PADDING = 2;
   private static final int STATUS_MARGIN = 6;
   private static final int PANEL_SIZE = 148;
+  private static final int MENU_PADDING = 4;
+  private static final int DRAG_THRESHOLD = 2;
+
+  private static int nextTeleportSequence;
+  private static AtlasPackets.TeleportRequest pendingTeleport;
+  private static SystemToast.SystemToastId teleportToast = new SystemToast.SystemToastId();
 
   private final AtlasCamera camera = new AtlasCamera();
   private final AtlasStructureOverlay structures = new AtlasStructureOverlay(camera);
@@ -47,12 +61,16 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
   private boolean settingsOpen;
   private int footerTop;
   private int toolbarLeft;
+  private int selectionInfoRight;
   private boolean initialized;
   private boolean centerOnSurface;
   private double downX;
   private double downY;
   private int dragging = -1;
   private boolean moved;
+  private AtlasTile.Marker pressedStructure;
+  private Button structureMenu;
+  private AtlasPackets.TeleportRequest lastTeleport;
   private Pick selected;
 
   private record Pick(int x, int y, int z, double pinX, double pinY, double pinZ,
@@ -88,6 +106,20 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
     }
   }
 
+  /** 接收当前连接发起的传送回执，包括地图关闭后收到的回执。 */
+  public static void receive(AtlasPackets.TeleportResult result) {
+    final var request = pendingTeleport;
+    if (request != null && request.seq() == result.seq()) {
+      finishTeleport(Minecraft.getInstance(), request, result);
+    }
+  }
+
+  /** 在连接切换时清除传送请求与提示。 */
+  public static void resetTeleport(Minecraft client) {
+    pendingTeleport = null;
+    hideTeleportMessage(client);
+  }
+
   private static Component tr(String key, Object... args) {
     return Component.translatable("gui.roadweaver.atlas." + key, args);
   }
@@ -106,6 +138,9 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
 
   @Override
   protected void init() {
+    closeStructureMenu();
+    pressedStructure = null;
+    structures.clear();
     if (scene != null && !initialized) {
       center();
       initialized = true;
@@ -179,6 +214,7 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
   private void setSettingsOpen(boolean open) {
     settingsOpen = open;
     dragging = -1;
+    pressedStructure = null;
     rebuildWidgets();
     scheduleNarration();
   }
@@ -192,6 +228,8 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
     showPlaces = enabled;
     places.setMessage(layer("places", enabled));
     if (!enabled) {
+      closeStructureMenu();
+      pressedStructure = null;
       structures.clear();
       if (selected != null && selected.structure() != null) {
         selected = null;
@@ -264,9 +302,12 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
     if (camera.overhead == overhead) {
       return;
     }
+    closeStructureMenu();
     camera.cancelZoom();
     anchorCenter();
     camera.overhead = overhead;
+    pressedStructure = null;
+    structures.clear();
     view.setMessage(tr(camera.overhead ? "to3d" : "to2d"));
   }
 
@@ -293,6 +334,7 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
     if (showPlaces) {
       structures.extract(g, scene, width, height, footerTop);
     }
+    selectionInfoRight = 0;
     if (selected != null) {
       if (selected.structure() != null) {
         structures.outline(g, selected.structure());
@@ -303,9 +345,9 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
       }
       Component info = tr("selection", selected.name, selected.x, selected.y, selected.z,
           selected.status);
-      int infoRight = Math.min(width - 6, 14 + font.width(info));
-      g.fill(6, footerTop - 17, infoRight, footerTop - 3, 0xe421302e);
-      g.enableScissor(6, footerTop - 17, infoRight - 4, footerTop - 3);
+      selectionInfoRight = Math.min(width - 6, 14 + font.width(info));
+      g.fill(6, footerTop - 17, selectionInfoRight, footerTop - 3, 0xe421302e);
+      g.enableScissor(6, footerTop - 17, selectionInfoRight - 4, footerTop - 3);
       g.text(font, info, 10, footerTop - 14, 0xffffedcf, false);
       g.disableScissor();
     }
@@ -319,11 +361,22 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
       g.nextStratum();
       int x = (width - PANEL_SIZE) / 2;
       int y = (height - PANEL_SIZE) / 2;
-      g.blitSprite(RenderPipelines.GUI_TEXTURED, SETTINGS_BACKGROUND, x, y,
+      g.blitSprite(RenderPipelines.GUI_TEXTURED, POPUP_BACKGROUND, x, y,
           PANEL_SIZE, PANEL_SIZE);
       g.centeredText(font, SETTINGS_TITLE, width / 2, y + 13, 0xffffffff);
     }
-    super.extractRenderState(g, mx, my, partial);
+    final boolean menuOpen = structureMenu != null;
+    super.extractRenderState(g, menuOpen ? -1 : mx, menuOpen ? -1 : my, partial);
+    if (menuOpen) {
+      g.nextStratum();
+      g.blitSprite(RenderPipelines.GUI_TEXTURED, POPUP_BACKGROUND,
+          structureMenu.getX() - MENU_PADDING, structureMenu.getY() - MENU_PADDING,
+          structureMenu.getWidth() + 2 * MENU_PADDING,
+          structureMenu.getHeight() + 2 * MENU_PADDING);
+      structureMenu.extractRenderState(g, mx, my, partial);
+    } else if (dragging == -1 && structureMenuTargetAt(mx, my) != null) {
+      g.setTooltipForNextFrame(font, STRUCTURE_MENU_HINT, mx, my);
+    }
   }
 
   private void extractFooter(GuiGraphicsExtractor g) {
@@ -349,6 +402,99 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
 
   private AtlasCamera.Hit ground(double sx, double sy) {
     return camera.ground(sx, sy, width, height, level.getMinY(), level.getMaxY() + 1, scene::at);
+  }
+
+  private AtlasTile.Marker structureMenuTargetAt(double x, double y) {
+    if (camera.overhead || settingsOpen || !showPlaces
+        || (x >= 6 && x < selectionInfoRight && y >= footerTop - 17 && y < footerTop - 3)) {
+      return null;
+    }
+    return structures.pick(x, y);
+  }
+
+  private void openStructureMenu(AtlasTile.Marker marker, double mouseX, double mouseY) {
+    final int menuWidth = Math.min(width, font.width(TELEPORT_HERE) + 12 + 2 * MENU_PADDING);
+    final int menuHeight = BUTTON_HEIGHT + 2 * MENU_PADDING;
+    if (menuWidth <= 2 * MENU_PADDING || footerTop < menuHeight) {
+      return;
+    }
+    int x = (int) mouseX + MENU_PADDING;
+    int y = (int) mouseY + MENU_PADDING;
+    if (x + menuWidth > width) {
+      x = Math.max(0, (int) mouseX - MENU_PADDING - menuWidth);
+    }
+    if (y + menuHeight > footerTop) {
+      y = Math.max(0, (int) mouseY - MENU_PADDING - menuHeight);
+    }
+    camera.cancelZoom();
+    setDragging(false);
+    structureMenu = addWidget(Button.builder(TELEPORT_HERE, button -> {
+      closeStructureMenu();
+      requestTeleport(marker);
+    }).bounds(x + MENU_PADDING, y + MENU_PADDING,
+        menuWidth - 2 * MENU_PADDING, BUTTON_HEIGHT).build());
+    setInitialFocus(structureMenu);
+    scheduleNarration();
+  }
+
+  private void closeStructureMenu() {
+    if (structureMenu != null) {
+      removeWidget(structureMenu);
+      structureMenu = null;
+    }
+  }
+
+  private void requestTeleport(AtlasTile.Marker marker) {
+    if (!canUseMap() || minecraft.player == null) {
+      return;
+    }
+    if (pendingTeleport != null) {
+      showTeleportMessage(minecraft, TELEPORT_PENDING);
+      return;
+    }
+    final var request = new AtlasPackets.TeleportRequest(
+        ++nextTeleportSequence, marker.x(), marker.z());
+    pendingTeleport = request;
+    if (ClientNetBridge.requestAtlasTeleport(request)) {
+      lastTeleport = request;
+      showTeleportMessage(minecraft, TELEPORT_PENDING);
+    } else {
+      pendingTeleport = null;
+      showTeleportMessage(minecraft, tr("teleport_unavailable"));
+    }
+  }
+
+  private static void finishTeleport(Minecraft client, AtlasPackets.TeleportRequest request,
+      AtlasPackets.TeleportResult result) {
+    pendingTeleport = null;
+    if (result.status() == AtlasPackets.TeleportStatus.SUCCESS) {
+      hideTeleportMessage(client);
+      if (client.gui.screen() instanceof AtlasScreen screen && screen.lastTeleport == request) {
+        client.gui.setScreen(null);
+      }
+      if (client.player != null) {
+        client.player.sendOverlayMessage(Component.translatable(
+            "gui.roadweaver.map.teleport.success_pos", result.x(), result.y(), result.z()));
+      }
+      return;
+    }
+    showTeleportMessage(client, switch (result.status()) {
+      case DENIED -> Component.translatable("gui.roadweaver.map.teleport.denied");
+      case INVALID_TARGET -> tr("teleport_invalid_target");
+      case LOAD_FAILED -> tr("teleport_load_failed");
+      case UNSAFE_LANDING -> tr("teleport_unsafe_landing");
+      case BUSY -> tr("teleport_busy");
+      default -> tr("teleport_unavailable");
+    });
+  }
+
+  private static void showTeleportMessage(Minecraft client, Component message) {
+    SystemToast.addOrUpdate(client.gui.toastManager(), teleportToast, TELEPORT_TITLE, message);
+  }
+
+  private static void hideTeleportMessage(Minecraft client) {
+    SystemToast.forceHide(client.gui.toastManager(), teleportToast);
+    teleportToast = new SystemToast.SystemToastId();
   }
 
   private void select(double mx, double my) {
@@ -399,6 +545,17 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
     if (scene == null) {
       return false;
     }
+    if (structureMenu != null) {
+      if (e.x() >= structureMenu.getX() - MENU_PADDING
+          && e.x() < structureMenu.getRight() + MENU_PADDING
+          && e.y() >= structureMenu.getY() - MENU_PADDING
+          && e.y() < structureMenu.getBottom() + MENU_PADDING) {
+        structureMenu.mouseClicked(e, twice);
+      } else {
+        closeStructureMenu();
+      }
+      return true;
+    }
     boolean wasSettingsOpen = settingsOpen;
     if (super.mouseClicked(e, twice)) {
       if (wasSettingsOpen != settingsOpen) {
@@ -410,9 +567,13 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
     if (settingsOpen || e.y() >= footerTop) {
       return true;
     }
-    if (e.button() == InputConstants.MOUSE_BUTTON_LEFT
-        || (e.button() == InputConstants.MOUSE_BUTTON_RIGHT && !camera.overhead)) {
-      dragging = e.button(); downX = e.x(); downY = e.y(); moved = false;
+    final boolean right = e.button() == InputConstants.MOUSE_BUTTON_RIGHT;
+    if (e.button() == InputConstants.MOUSE_BUTTON_LEFT || (right && !camera.overhead)) {
+      dragging = e.button();
+      downX = e.x();
+      downY = e.y();
+      moved = false;
+      pressedStructure = right ? structureMenuTargetAt(downX, downY) : null;
       return true;
     }
     return false;
@@ -423,8 +584,11 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
     if (!moved) {
       dx = e.x() - downX;
       dy = e.y() - downY;
-      if (Math.hypot(dx, dy) <= 2) { return true; }
+      if (Math.hypot(dx, dy) <= DRAG_THRESHOLD) {
+        return true;
+      }
       moved = true;
+      pressedStructure = null;
       if (dragging == InputConstants.MOUSE_BUTTON_RIGHT) {
         camera.cancelZoom();
         anchorCenter();
@@ -438,18 +602,32 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
     return true;
   }
 
-  @Override public boolean mouseReleased(MouseButtonEvent e) {
-    if (dragging == e.button()) {
-      if (dragging == InputConstants.MOUSE_BUTTON_LEFT && !moved && e.y() < footerTop) {
-        select(e.x(), e.y());
-      }
-      dragging = -1; return true;
+  @Override
+  public boolean mouseReleased(MouseButtonEvent e) {
+    if (dragging != e.button()) {
+      return super.mouseReleased(e);
     }
-    return super.mouseReleased(e);
+    final AtlasTile.Marker pressed = pressedStructure;
+    pressedStructure = null;
+    dragging = -1;
+    if (!moved && e.y() < footerTop) {
+      if (e.button() == InputConstants.MOUSE_BUTTON_LEFT) {
+        select(e.x(), e.y());
+      } else if (pressed != null && Math.hypot(e.x() - downX, e.y() - downY) <= DRAG_THRESHOLD) {
+        final AtlasTile.Marker released = structureMenuTargetAt(e.x(), e.y());
+        if (released != null && pressed.x() == released.x() && pressed.z() == released.z()) {
+          openStructureMenu(released, e.x(), e.y());
+        }
+      }
+    }
+    return true;
   }
 
   @Override
   public boolean mouseScrolled(double x, double y, double dx, double dy) {
+    if (structureMenu != null) {
+      return true;
+    }
     if (scene == null || settingsOpen || y >= footerTop) {
       return super.mouseScrolled(x, y, dx, dy);
     }
@@ -465,6 +643,14 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
       switchView();
       return true;
     }
+    if (structureMenu != null) {
+      if (e.isEscape()) {
+        closeStructureMenu();
+      } else {
+        structureMenu.keyPressed(e);
+      }
+      return true;
+    }
     return super.keyPressed(e);
   }
 
@@ -472,7 +658,9 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
 
   @Override
   public void removed() {
+    closeStructureMenu();
     dragging = -1;
+    pressedStructure = null;
     structures.clear();
     if (scene != null) {
       scene.close();

@@ -27,6 +27,13 @@
   "gui.roadweaver.atlas.planned": "已规划",
   "gui.roadweaver.atlas.manual": "已登记",
   "gui.roadweaver.atlas.predicted": "种子预测",
+  "gui.roadweaver.atlas.structure_menu_hint": "右键打开操作菜单",
+  "gui.roadweaver.atlas.teleport_pending": "正在传送…",
+  "gui.roadweaver.atlas.teleport_busy": "上一次传送尚未完成",
+  "gui.roadweaver.atlas.teleport_unavailable": "当前无法传送",
+  "gui.roadweaver.atlas.teleport_invalid_target": "目标结构已不可用",
+  "gui.roadweaver.atlas.teleport_load_failed": "目标区块加载失败",
+  "gui.roadweaver.atlas.teleport_unsafe_landing": "目标位置没有安全落点",
   "gui.roadweaver.initgen.stage.seed_sampling": "正在按种子预测地形",
   "gui.roadweaver.initgen.stage.seed_pathing": "正在使用预测地形寻路",
   "gui.roadweaver.seed_prediction.failure": "种子地形任务失败：%s",
@@ -385,3 +392,4 @@
   "config.roadweaver.loading_progress_debug_enabled": "加载界面调试明细",
   "config.roadweaver.loading_progress_debug_enabled.tooltip": "在加载界面的进度条下方额外显示后端、瓦片与吞吐等调试数据。默认关闭，加载时按住 Shift 也可临时展开。"
 }
+

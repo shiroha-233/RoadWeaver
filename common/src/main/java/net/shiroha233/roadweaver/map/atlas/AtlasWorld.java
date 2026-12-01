@@ -66,6 +66,7 @@ public final class AtlasWorld {
   final AreaRevisions surfaceRevisions = new AreaRevisions();
   final AreaRevisions roadRevisions = new AreaRevisions();
   final AtlasRequests.Versions versions = new AtlasRequests.Versions();
+  final Map<ServerPlayer, Integer> pendingTeleports = new HashMap<>();
   private final Cache<Long, SurfaceSnapshot> surfaces = CacheBuilder.newBuilder()
       .maximumWeight(64L << 20)
       .weigher((Long key, SurfaceSnapshot snapshot) -> snapshot.cacheWeight())

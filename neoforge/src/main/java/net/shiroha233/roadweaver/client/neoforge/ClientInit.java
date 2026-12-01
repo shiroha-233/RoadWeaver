@@ -58,12 +58,14 @@ public class ClientInit {
         public static void onPlayerLoggedIn(ClientPlayerNetworkEvent.LoggingIn event) {
             RawPathDebugOverlay.reset();
             ClientMapAccessGuard.reset();
+            AtlasScreen.resetTeleport(Minecraft.getInstance());
         }
 
         @SubscribeEvent
         public static void onPlayerLoggedOut(ClientPlayerNetworkEvent.LoggingOut event) {
             RawPathDebugOverlay.reset();
             ClientMapAccessGuard.reset();
+            AtlasScreen.resetTeleport(Minecraft.getInstance());
         }
 
         @SubscribeEvent
@@ -74,3 +76,4 @@ public class ClientInit {
         }
     }
 }
+
