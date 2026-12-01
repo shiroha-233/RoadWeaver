@@ -7,6 +7,7 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -77,10 +78,11 @@ public final class SampleCatalog {
   record Revision(long samples, long seed) {}
 
   Revision revision(AtlasTile.Key key) {
-    int minX = (key.minX() - 1) >> 8;
-    int minZ = (key.minZ() - 1) >> 8;
-    int maxX = (key.minX() + AtlasTile.SIZE) >> 8;
-    int maxZ = (key.minZ() + AtlasTile.SIZE) >> 8;
+    int step = key.lod().step();
+    int minX = (key.minX() - step) >> 8;
+    int minZ = (key.minZ() - step) >> 8;
+    int maxX = (key.minX() + key.span() + step - 1) >> 8;
+    int maxZ = (key.minZ() + key.span() + step - 1) >> 8;
     var seed = seedTerrain();
     return new Revision(revisions.at(minX, minZ, maxX, maxZ), seed == null ? 0
         : seed.cachedRevision(minX, minZ, maxX, maxZ));
@@ -176,7 +178,8 @@ public final class SampleCatalog {
   private CoarseTerrainTileKey gridKey(Grid grid, int x, int z) {
     int size = grid.chunks * 16;
     return new CoarseTerrainTileKey(level.dimension().identifier(), Math.floorDiv(x, size),
-        Math.floorDiv(z, size), grid.chunks, grid.step, RoadConstants.COARSE_TERRAIN_TILE_SCHEMA_VERSION);
+        Math.floorDiv(z, size), grid.chunks, grid.step,
+        RoadConstants.COARSE_TERRAIN_TILE_SCHEMA_VERSION);
   }
 
   private Page page(int x, int z) {
@@ -204,56 +207,115 @@ public final class SampleCatalog {
 
   void fill(AtlasTile tile) {
     var key = tile.key;
-    int minX = key.minX() - 1, minZ = key.minZ() - 1;
-    int maxX = key.minX() + AtlasTile.SIZE, maxZ = key.minZ() + AtlasTile.SIZE;
+    int step = key.lod().step(), offset = step / 2;
+    int minX = key.minX() - step + offset, minZ = key.minZ() - step + offset;
+    int maxX = key.minX() + key.span() + offset, maxZ = key.minZ() + key.span() + offset;
     var service = seedTerrain();
     PredictedTerrainField seed = service == null ? null
         : service.cachedField(minX, minZ, maxX, maxZ);
-    // Each source page is visited once, including one-column borders across negative coordinates.
-    for (int z = minZ; z <= maxZ; z = (z | 255) + 1) {
-      for (int x = minX; x <= maxX; x = (x | 255) + 1) {
+    for (int z = minZ; z <= maxZ; z = (z | 255) + 1 + offset) {
+      for (int x = minX; x <= maxX; x = (x | 255) + 1 + offset) {
         int endX = Math.min(maxX, x | 255), endZ = Math.min(maxZ, z | 255);
+        if (step != 1 && !missing(tile, x, z, endX, endZ, step)) {
+          continue;
+        }
         if (seed != null && seed.contains(x, z)) {
-          fillSeed(tile, seed, x, z, endX, endZ);
+          fillSeed(tile, seed, x, z, endX, endZ, step);
         } else {
-          fillGrid(tile, page(x, z), x, z, endX, endZ);
+          fillGrid(tile, page(x, z), x, z, endX, endZ, step);
         }
       }
     }
   }
 
+  private static boolean missing(AtlasTile tile, int minX, int minZ,
+                                 int maxX, int maxZ, int step) {
+    for (int z = minZ; z <= maxZ; z += step) {
+      for (int x = minX; x <= maxX; x += step) {
+        if (tile.source[tile.columnAt(x, z)] == AtlasTile.MISSING) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private static void fillSeed(AtlasTile tile, PredictedTerrainField seed,
-                               int minX, int minZ, int maxX, int maxZ) {
-    for (int z = minZ; z <= maxZ; z++) {
-      for (int x = minX; x <= maxX; x++) {
+                               int minX, int minZ, int maxX, int maxZ, int step) {
+    for (int z = minZ; z <= maxZ; z += step) {
+      for (int x = minX; x <= maxX; x += step) {
+        int column = tile.columnAt(x, z);
+        if (tile.source[column] == AtlasTile.EXPLORED) {
+          continue;
+        }
         int floor = seed.oceanFloor(x, z);
         int top = seed.height(x, z);
         int rgb = TerrainTilePalette.colorFor(seed.biome(x, z), floor, seed.seaLevel(),
             floor, false, top > floor, 1.0);
-        tile.set(tile.columnAt(x, z), floor, top, rgb, AtlasTile.SEED, 1);
+        tile.set(column, floor, top, rgb, AtlasTile.SEED, step);
       }
     }
   }
 
-  private static void fillGrid(AtlasTile tile, Page region, int minX, int minZ, int maxX, int maxZ) {
+  private static void fillGrid(AtlasTile tile, Page region, int minX, int minZ, int maxX,
+                               int maxZ, int step) {
     boolean hasExact = !region.exact.isEmpty();
     if (region.coarse.isEmpty() && !hasExact) { return; }
-    for (int z = minZ; z <= maxZ; z++) {
-      for (int x = minX; x <= maxX; x++) {
+    for (int z = minZ; z <= maxZ; z += step) {
+      for (int x = minX; x <= maxX; x += step) {
         int i = tile.columnAt(x, z);
+        if (tile.source[i] == AtlasTile.EXPLORED) {
+          continue;
+        }
         for (var grid : region.coarse) {
           if (grid.contains(x, z)) {
             tile.set(i, grid.oceanFloor(x, z), grid.height(x, z), grid.terrainArgb(x, z),
-                AtlasTile.GRID, grid.key().step());
+                AtlasTile.GRID, Math.max(step, grid.key().step()));
             break;
           }
         }
         var sample = hasExact ? region.exact.get((z & 255) * 256 + (x & 255)) : null;
         if (sample != null) {
           int rgb = tile.source[i] == AtlasTile.MISSING ? 0xff87a16d : tile.color[i];
-          tile.set(i, sample.oceanFloorWg(), sample.worldSurfaceWg(), rgb, AtlasTile.GRID, 1);
+          tile.set(i, sample.oceanFloorWg(), sample.worldSurfaceWg(), rgb, AtlasTile.GRID, step);
         }
+      }
+    }
+    if (step > 1 && hasExact && missing(tile, minX, minZ, maxX, maxZ, step)) {
+      fillSparseSamples(tile, region.exact, minX, minZ, maxX, maxZ, step);
+    }
+  }
+
+  private static void fillSparseSamples(AtlasTile tile, Map<Integer, AccurateHeightSample> exact,
+                                        int minX, int minZ, int maxX, int maxZ, int step) {
+    int regionX = minX & ~255, regionZ = minZ & ~255;
+    int half = step / 2;
+    int left = minX - half, top = minZ - half;
+    int right = maxX - Math.floorMod(maxX - minX, step) + half;
+    int bottom = maxZ - Math.floorMod(maxZ - minZ, step) + half;
+    int[] nearest = new int[tile.source.length];
+    Arrays.fill(nearest, Integer.MAX_VALUE);
+    for (var entry : exact.entrySet()) {
+      int index = entry.getKey();
+      int x = regionX + (index & 255);
+      int z = regionZ + (index >>> 8);
+      if (x < left || z < top || x >= right || z >= bottom) {
+        continue;
+      }
+      int column = tile.columnAt(x, z);
+      if (tile.source[column] == AtlasTile.MISSING) {
+        int dx = Math.floorMod(x, step) - half, dz = Math.floorMod(z, step) - half;
+        int candidate = (dx * dx + dz * dz) << 16 | index;
+        nearest[column] = Math.min(nearest[column], candidate);
+      }
+    }
+    for (int column = 0; column < nearest.length; column++) {
+      if (nearest[column] != Integer.MAX_VALUE) {
+        var sample = exact.get(nearest[column] & 65535);
+        tile.set(column, sample.oceanFloorWg(), sample.worldSurfaceWg(), 0xff87a16d,
+            AtlasTile.GRID, step);
       }
     }
   }
 }
+

@@ -35,6 +35,7 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
   private static final int PANEL_SIZE = 148;
 
   private final AtlasCamera camera = new AtlasCamera();
+  private final AtlasStructureOverlay structures = new AtlasStructureOverlay(camera);
   private final ClientLevel level;
   private final Button[] toolbar = new Button[6];
   private AtlasScene scene;
@@ -55,9 +56,15 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
   private Pick selected;
 
   private record Pick(int x, int y, int z, double pinX, double pinY, double pinZ,
-                      Component name, Component status) {
-    Pick(int x, int y, int z, Component name, Component status) {
-      this(x, y, z, x, y, z, name, status);
+                      Component name, Component status, AtlasTile.Marker structure) {
+    Pick(int x, int y, int z, double pinX, double pinY, double pinZ,
+        Component name, Component status) {
+      this(x, y, z, pinX, pinY, pinZ, name, status, null);
+    }
+
+    Pick(AtlasTile.Marker marker) {
+      this(marker.x(), marker.y(), marker.z(), marker.x(), marker.y(), marker.z(),
+          Component.literal(marker.name()), tr(marker.status()), marker);
     }
   }
 
@@ -184,6 +191,12 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
   private void setShowPlaces(boolean enabled) {
     showPlaces = enabled;
     places.setMessage(layer("places", enabled));
+    if (!enabled) {
+      structures.clear();
+      if (selected != null && selected.structure() != null) {
+        selected = null;
+      }
+    }
   }
 
   @Override
@@ -212,9 +225,9 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
     camera.cancelZoom();
     if (minecraft.player != null) {
       camera.x = minecraft.player.getX();
-      camera.y = Math.clamp(minecraft.player.getY(), level.getMinY(), level.getMaxY() + 1);
+      camera.y = minecraft.player.getY();
       camera.z = minecraft.player.getZ();
-      centerOnSurface = true;
+      centerOnSurface = camera.overhead;
       alignToSurface();
     }
   }
@@ -273,29 +286,21 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
       return;
     }
     camera.advanceZoom(System.nanoTime());
-    scene.render(g, minecraft, camera, width, height, showRoads, level.getMinY(),
-        level.getMaxY() + 1);
+    float worldPartial = minecraft.getDeltaTracker().getGameTimeDeltaPartialTick(false);
+    scene.render(g, minecraft, camera, width, height, footerTop, showRoads, showPlaces,
+        level.getMinY(), level.getMaxY() + 1, worldPartial);
     g.nextStratum();
     if (showPlaces) {
-      scene.forEachMarker(m -> {
-        int x = sx(m.x(), m.z());
-        int y = sy(m.x(), m.y(), m.z());
-        if (x >= 0 && y >= 0 && x < width && y < height) {
-          g.fill(x - 3, y - 3, x + 4, y + 4, 0xff443a29);
-          g.fill(x - 2, y - 2, x + 3, y + 3, 0xffffdc93);
-        }
-      });
-    }
-    if (minecraft.player != null) {
-      var player = minecraft.player;
-      int x = sx(player.getX(), player.getZ());
-      int y = sy(player.getX(), surfaceY(player.getX(), player.getZ(), player.getY()), player.getZ());
-      g.fill(x-3,y-3,x+4,y+4,0xff163a34); g.fill(x-2,y-2,x+3,y+3,0xffa2f1c4);
+      structures.extract(g, scene, width, height, footerTop);
     }
     if (selected != null) {
-      int x = sx(selected.pinX, selected.pinZ);
-      int y = sy(selected.pinX, selected.pinY, selected.pinZ);
-      g.outline(x-5,y-5,11,11,0xffffedbb);
+      if (selected.structure() != null) {
+        structures.outline(g, selected.structure());
+      } else {
+        int x = sx(selected.pinX, selected.pinZ);
+        int y = sy(selected.pinX, selected.pinY, selected.pinZ);
+        g.outline(x - 5, y - 5, 11, 11, 0xffffedbb);
+      }
       Component info = tr("selection", selected.name, selected.x, selected.y, selected.z,
           selected.status);
       int infoRight = Math.min(width - 6, 14 + font.width(info));
@@ -314,7 +319,8 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
       g.nextStratum();
       int x = (width - PANEL_SIZE) / 2;
       int y = (height - PANEL_SIZE) / 2;
-      g.blitSprite(RenderPipelines.GUI_TEXTURED, SETTINGS_BACKGROUND, x, y, PANEL_SIZE, PANEL_SIZE);
+      g.blitSprite(RenderPipelines.GUI_TEXTURED, SETTINGS_BACKGROUND, x, y,
+          PANEL_SIZE, PANEL_SIZE);
       g.centeredText(font, SETTINGS_TITLE, width / 2, y + 13, 0xffffffff);
     }
     super.extractRenderState(g, mx, my, partial);
@@ -346,6 +352,11 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
   }
 
   private void select(double mx, double my) {
+    AtlasTile.Marker marker = showPlaces ? structures.pick(mx, my) : null;
+    if (marker != null) {
+      selected = new Pick(marker);
+      return;
+    }
     Pick[] best = {null};
     double[] radius = {7};
     if (showRoads) {
@@ -363,21 +374,12 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
           }
       });
     }
-    if (showPlaces) {
-      scene.forEachMarker(m -> {
-          double d = Math.hypot(sx(m.x(),m.z())-mx,sy(m.x(),m.y(),m.z())-my);
-          if (d <= radius[0]) {
-            best[0] = new Pick(m.x(),m.y(),m.z(),Component.literal(m.name()),tr(m.status()));
-            radius[0] = d;
-          }
-      });
-    }
     if (best[0] != null) { selected = best[0]; return; }
     var hit = ground(mx, my);
     if (hit == null) {
       double x = camera.worldX(mx, my, camera.y, width, height);
       double z = camera.worldZ(mx, my, camera.y, width, height);
-      selected = new Pick((int)Math.floor(x), (int)Math.floor(camera.y), (int)Math.floor(z),
+      selected = new Pick((int) Math.floor(x), (int) Math.floor(camera.y), (int) Math.floor(z),
           x, camera.y, z, tr("unknown"), Component.empty());
       return;
     }
@@ -471,6 +473,7 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
   @Override
   public void removed() {
     dragging = -1;
+    structures.clear();
     if (scene != null) {
       scene.close();
       scene = null;
@@ -480,3 +483,4 @@ public final class AtlasScreen extends Screen implements RevocableMapScreen {
 
   @Override public void onMapAccessRevoked() { ClientMapAccessGuard.notifyDenied(minecraft); }
 }
+

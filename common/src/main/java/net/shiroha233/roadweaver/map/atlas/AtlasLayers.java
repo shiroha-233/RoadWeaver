@@ -10,6 +10,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.ChunkPos;
@@ -43,14 +44,32 @@ final class AtlasLayers {
   }
 
   private static void addCoverage(AtlasCoverage coverage, int ax, int az, int bx, int bz) {
-    coverage.addArea(Math.min(ax, bx) - 1, Math.min(az, bz) - 1, Math.max(ax, bx), Math.max(az, bz));
+    coverage.addArea(Math.min(ax, bx) - 1, Math.min(az, bz) - 1,
+        Math.max(ax, bx), Math.max(az, bz));
   }
 
-  static AtlasTile read(AtlasWorld world, UUID player, AtlasTile.Key key, long explored) {
+  static AtlasTile read(AtlasWorld world, UUID player, AtlasTile.Key key, long explored,
+                        BooleanSupplier cancelled) {
     AtlasTile tile = new AtlasTile(key);
+    if (key.lod() != AtlasLod.FULL) {
+      world.lod.fill(tile, player);
+    }
+    if (cancelled.getAsBoolean()) {
+      return tile;
+    }
     world.samples.fill(tile);
-    addExplored(world, tile, explored);
-    overlays(world, player, key.minX(), key.minZ(), AtlasTile.SIZE, (info, source) -> {
+    if (key.lod() == AtlasLod.FULL) {
+      addExplored(world, tile, explored, cancelled);
+    }
+    if (key.overlay() && !cancelled.getAsBoolean()) {
+      addOverlays(world, player, tile);
+    }
+    return tile;
+  }
+
+  private static void addOverlays(AtlasWorld world, UUID player, AtlasTile tile) {
+    var key = tile.key;
+    overlays(world, player, key.minX(), key.minZ(), key.span(), (info, source) -> {
       if (tile.markers.size() >= 4096) {
         return;
       }
@@ -60,7 +79,6 @@ final class AtlasLayers {
           pos.getZ(), info.structureId() == null ? "unknown" : info.structureId(),
           manual ? "manual" : "predicted"));
     }, (line, drape) -> addSegment(tile, line, drape));
-    return tile;
   }
 
   private static void overlays(AtlasWorld world, UUID player, int minX, int minZ, int size,
@@ -82,8 +100,8 @@ final class AtlasLayers {
       }
     }
     for (var road : RoadShardStorage.queryRect(level, minX, minZ, maxX, maxZ)) {
-      if (road.hasOwnerPair()
-          && (!visibility.endpoint(road.ownerA2dKey()) || !visibility.endpoint(road.ownerB2dKey()))) {
+      if (road.hasOwnerPair() && (!visibility.endpoint(road.ownerA2dKey())
+          || !visibility.endpoint(road.ownerB2dKey()))) {
         continue;
       }
       var view = ROAD_LINES.asMap().computeIfAbsent(road, AtlasLayers::prepareRoad);
@@ -145,7 +163,8 @@ final class AtlasLayers {
     }
   }
 
-  private static void addExplored(AtlasWorld world, AtlasTile tile, long explored) {
+  private static void addExplored(AtlasWorld world, AtlasTile tile, long explored,
+                                  BooleanSupplier cancelled) {
     int baseX = tile.key.minX() >> 4;
     int baseZ = tile.key.minZ() >> 4;
     int n = AtlasTile.CHUNKS;
@@ -153,6 +172,9 @@ final class AtlasLayers {
     var snapshots = new SurfaceSnapshot[width * width];
     for (int cz = -1; cz <= n; cz++) {
       for (int cx = -1; cx <= n; cx++) {
+        if (cancelled.getAsBoolean()) {
+          return;
+        }
         int index = cx + 1 + (cz + 1) * width;
         if ((explored & 1L << index) == 0) {
           continue;
@@ -169,8 +191,8 @@ final class AtlasLayers {
         for (int z = Math.max(-1, z0); z < Math.min(AtlasTile.SIZE + 1, z0 + 16); z++) {
           for (int x = Math.max(-1, x0); x < Math.min(AtlasTile.SIZE + 1, x0 + 16); x++) {
             int col = x - x0 + (z - z0) * 16;
-            tile.set(AtlasTile.index(x, z), snapshot.floor[col], snapshot.top[col], snapshot.colors[col],
-                AtlasTile.EXPLORED, 1);
+            tile.set(AtlasTile.index(x, z), snapshot.floor[col], snapshot.top[col],
+                snapshot.colors[col], AtlasTile.EXPLORED, 1);
           }
         }
       }
@@ -178,6 +200,9 @@ final class AtlasLayers {
     var neighbors = new SurfaceSnapshot[4];
     for (int cz = 0; cz < n; cz++) {
       for (int cx = 0; cx < n; cx++) {
+        if (cancelled.getAsBoolean()) {
+          return;
+        }
         int i = cx + 1 + (cz + 1) * width;
         if (snapshots[i] == null) {
           continue;
@@ -244,9 +269,9 @@ final class AtlasLayers {
 
   private static int height(AtlasTile tile, BlockPos pos) {
     var key = tile.key;
-    int x = Math.clamp(pos.getX() - key.minX(), -1, AtlasTile.SIZE);
-    int z = Math.clamp(pos.getZ() - key.minZ(), -1, AtlasTile.SIZE);
-    int i = AtlasTile.index(x, z);
+    int x = Math.clamp(pos.getX(), key.minX() - 1, key.minX() + key.span());
+    int z = Math.clamp(pos.getZ(), key.minZ() - 1, key.minZ() + key.span());
+    int i = tile.columnAt(x, z);
     return tile.source[i] == AtlasTile.MISSING ? pos.getY() : tile.surface[i];
   }
 
@@ -263,7 +288,10 @@ final class AtlasLayers {
     var key = tile.key;
     int ax = line.x(), az = line.z(), bx = line.bx(), bz = line.bz();
     int minX = key.minX(), minZ = key.minZ();
-    int maxX = minX + AtlasTile.SIZE, maxZ = minZ + AtlasTile.SIZE;
+    int maxX = minX + key.span(), maxZ = minZ + key.span();
+    if (ax == maxX && bx == maxX || az == maxZ && bz == maxZ) {
+      return;
+    }
     if (Math.min(ax, bx) > maxX || Math.max(ax, bx) < minX
         || Math.min(az, bz) > maxZ || Math.max(az, bz) < minZ) { return; }
     if (!drape && ax >= minX && ax <= maxX && bx >= minX && bx <= maxX
@@ -301,3 +329,4 @@ final class AtlasLayers {
 
   private AtlasLayers() {}
 }
+

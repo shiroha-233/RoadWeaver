@@ -21,5 +21,7 @@ abstract class AtlasPipelineMixin {
     register(AtlasPipeline.TERRAIN);
     register(AtlasPipeline.ROADS);
     register(AtlasPipeline.COMPOSITE);
+    register(AtlasPipeline.PLAYER_REGION);
   }
 }
+

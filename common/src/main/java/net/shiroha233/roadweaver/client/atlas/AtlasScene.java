@@ -1,9 +1,9 @@
 package net.shiroha233.roadweaver.client.atlas;
 
-import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -17,80 +17,112 @@ import java.util.zip.CRC32C;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.renderer.DynamicGpuData;
+import net.shiroha233.roadweaver.client.atlas.AtlasTileCache.Payload;
 import net.shiroha233.roadweaver.client.atlas.AtlasTileCache.Prepared;
 import net.shiroha233.roadweaver.client.atlas.AtlasTileCache.Version;
 import net.shiroha233.roadweaver.map.atlas.AtlasCoverage;
+import net.shiroha233.roadweaver.map.atlas.AtlasLod;
 import net.shiroha233.roadweaver.map.atlas.AtlasTile;
 import net.shiroha233.roadweaver.network.payload.AtlasPackets;
 import net.shiroha233.roadweaver.network.platform.ClientNetBridge;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.joml.Vector4f;
+import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** 固定分辨率地图的视口请求、后台网格与客户端资源生命周期。 */
+/** 调度地图分档请求和网格上传，并保留可绘制的地表直到替代瓦片就绪。 */
 final class AtlasScene implements AutoCloseable {
+  private static final Logger LOG = LoggerFactory.getLogger("roadweaver");
   private static final AtomicInteger SEQUENCE = new AtomicInteger();
   private static final Vector4f WHITE = new Vector4f(1);
   private static final Vector3f NO_OFFSET = new Vector3f();
   private static final Matrix4f IDENTITY = new Matrix4f();
+  private static final int MIB = 1 << 20;
   private static final int REFRESH_TICKS = 400;
+  private static final int COVERAGE_REFRESH_TICKS = 100;
   private static final int SURFACE_REFRESH_TICKS = 20;
   private static final int RETRY_TICKS = 4;
-  private static final int FIRST_TILES_WITHOUT_COVERAGE = 4;
-  private static final int MAX_IN_PROGRESS = 32;
-  private static final int MAX_LOCAL_WORK = MAX_IN_PROGRESS - AtlasPackets.MAX_TILE_REQUESTS;
   private static final int MAX_CACHED_REGIONS = 96;
-  private static final int MAX_OFFSCREEN_TILES = 384;
-  private static final long CACHED_PAYLOAD_BYTES = 128L << 20;
-  private static final long CACHED_MESH_BYTES = 96L << 20;
-  private static final int UPLOAD_BYTES_PER_FRAME = 6 << 20;
-  private static final long GPU_HISTORY_BYTES = 96L << 20;
-  private static final long READY_BYTES = 48L << 20;
+  private static final int MAX_IDLE_SLOTS = 384;
+  private static final int PREVIEW_REQUESTS = 12;
+  private static final int DETAIL_REQUESTS = 8;
+  private static final int OVERLAY_REQUESTS = 3;
+  private static final int UPLOAD_WORDS = 6 * MIB / Integer.BYTES;
+  private static final int UPLOAD_CHUNK_WORDS = MIB / Integer.BYTES;
+  private static final int SEAM_GPU_RESERVE = MIB;
+  private static final int COARSE_GPU_RESERVE = 12 * MIB;
+  private static final int COARSE_CPU_RESERVE = 4 * MIB;
 
   static final class Slot {
     final AtlasTile.Key key;
     final Matrix4f modelView = new Matrix4f();
-    final DynamicGpuData.Transform uniform = new DynamicGpuData.Transform(modelView, WHITE, NO_OFFSET, IDENTITY);
-    final List<AtlasCanvas.Draw> geometry = new ArrayList<>(1);
-    Prepared ready;
-    boolean loaded;
-    boolean preparing;
-    boolean empty;
+    final DynamicGpuData.Transform uniform =
+        new DynamicGpuData.Transform(modelView, WHITE, NO_OFFSET, IDENTITY);
+    final BitSet drawn = new BitSet();
+    AtlasTile tile;
+    AtlasCanvas.Draw draw;
+    int[] sections;
+    int[] coverage;
     float minY;
     float maxY;
+    long gpuBytes;
+    long decodedBytes;
     Version version;
-    boolean resident;
-    long retryAt;
-    int terrainOffset;
-    int roadOffset;
+    boolean empty;
     long next;
-    int seq;
+    long retryAt;
     int retryTicks = RETRY_TICKS;
+    int wantedEpoch;
+    int seq;
+    long requestRevision;
     byte[][] parts;
     long responseRevision;
-    long requestRevision;
     int received;
+    int wireBytes;
+    Arrival arrival;
+    Job job;
+    Prepared ready;
+    long readyBytes;
+    AtlasCanvas.Draw uploading;
+    int terrainOffset;
+    int roadOffset;
 
-    Slot(AtlasTile.Key key) { this.key = key; }
+    Slot(AtlasTile.Key key) {
+      this.key = key;
+    }
 
-    boolean active() { return seq != 0 || preparing || ready != null; }
+    boolean active() {
+      return seq != 0 || arrival != null || job != null || ready != null;
+    }
+
+    boolean reusable() {
+      return empty || tile != null;
+    }
 
     DynamicGpuData.Transform transform(AtlasCamera camera, int w, int h) {
       camera.transform(modelView, key.minX(), key.minZ(), w, h);
       return uniform;
     }
-
-    void releaseGeometry() {
-      geometry.forEach(AtlasCanvas.Draw::close);
-      geometry.clear();
-      resident = false;
-    }
   }
 
   private record Wanted(AtlasTile.Key key, CoverageSlot region) {}
+
   private record Frame(double x, double y, double z, double scale, double yaw, double pitch,
-                       int width, int height, boolean roads) {}
+                       int width, int height, boolean roads, boolean places) {}
+
+  private record Arrival(byte[][] parts, int bytes, Version cached, long revision) {}
+
+  private static final class Job {
+    final Arrival arrival;
+    final int work;
+    volatile boolean cancelled;
+
+    Job(Arrival arrival, int work) {
+      this.arrival = arrival;
+      this.work = work;
+    }
+  }
 
   private static final class CoverageSlot {
     final AtlasCoverage.Key key;
@@ -98,37 +130,53 @@ final class AtlasScene implements AutoCloseable {
     int seq;
     long next;
 
-    CoverageSlot(AtlasCoverage.Key key) { this.key = key; }
+    CoverageSlot(AtlasCoverage.Key key) {
+      this.key = key;
+    }
   }
 
   private final Map<AtlasTile.Key, Slot> slots = new LinkedHashMap<>(64, .75f, true);
-  private final AtlasTileCache cache = new AtlasTileCache(CACHED_PAYLOAD_BYTES, CACHED_MESH_BYTES);
   private final Map<Integer, Slot> requests = new HashMap<>();
   private final Map<AtlasCoverage.Key, CoverageSlot> regions = new LinkedHashMap<>(16, .75f, true);
   private final Map<Integer, CoverageSlot> coverageRequests = new HashMap<>();
-  private final List<Slot> readyUploads = new ArrayList<>();
   private final List<Slot> visible = new ArrayList<>();
-  private final List<Slot> batch = new ArrayList<>();
+  private final List<Slot> arrivals = new ArrayList<>();
+  private final List<Slot> ready = new ArrayList<>();
   private final AtlasCanvas canvas = new AtlasCanvas();
-  private final AtlasResidency<Slot> gpu =
-      new AtlasResidency<>(GPU_HISTORY_BYTES, 512, Slot::releaseGeometry);
-  private final ExecutorService meshes = Executors.newFixedThreadPool(
-      Math.clamp(Runtime.getRuntime().availableProcessors() / 2, 1, 4),
-      Thread.ofPlatform().name("RW-Atlas-Mesh-", 1).daemon().factory());
+  private final AtlasTerrainSelection selection = new AtlasTerrainSelection();
+  private final AtlasTileCache cache = new AtlasTileCache(32L * MIB);
+  private final AtlasResidency decoded = new AtlasResidency(32L * MIB);
+  private final AtlasResidency gpu = new AtlasResidency(96L * MIB);
+  private final AtlasResidency previewWire = new AtlasResidency(MIB);
+  private final AtlasResidency detailWire = new AtlasResidency(7L * MIB);
+  private final AtlasResidency previewWork = new AtlasResidency(3L * MIB);
+  private final AtlasResidency detailWork = new AtlasResidency(21L * MIB);
+  private final ExecutorService previewMeshes = Executors.newSingleThreadExecutor(
+      Thread.ofPlatform().name("RW-Atlas-Preview-Mesh").daemon().factory());
+  private final ExecutorService detailMeshes = Executors.newFixedThreadPool(2,
+      Thread.ofPlatform().name("RW-Atlas-Detail-Mesh-", 1).daemon().factory());
   private final AtlasMesh.Materials materials = new AtlasMesh.Materials();
-  private AtlasViewport viewport;
-  private List<Wanted> wanted = List.of();
+  private final Matrix4f seamMatrix = new Matrix4f();
+  private final DynamicGpuData.Transform seamTransform =
+      new DynamicGpuData.Transform(seamMatrix, WHITE, NO_OFFSET, IDENTITY);
+  private AtlasCanvas.Draw seamDraw;
+  private long seamBytes;
+  private List<Wanted> previews = List.of();
+  private List<Wanted> details = List.of();
+  private List<Wanted> overlays = List.of();
   private List<CoverageSlot> wantedRegions = List.of();
-  private int cacheCursor;
-  private int wantedCursor;
-  private int preparing;
-  private long readyBytes;
-  private long retryWantedAt = Long.MAX_VALUE;
-  private long refreshTick = -1;
+  private AtlasViewport viewport;
+  private AtlasViewport.Bounds selectionBounds;
+  private AtlasLod lod = AtlasLod.FOUR;
+  private AtlasLod requestedLod;
   private Frame frame;
   private long viewportTick = -1;
-  private boolean redraw;
   private long clock;
+  private long refreshTick = -1;
+  private int epoch;
+  private boolean overlaysEnabled;
+  private boolean selectionDirty;
+  private boolean redraw;
   private boolean closed;
 
   void tick() {
@@ -136,139 +184,245 @@ final class AtlasScene implements AutoCloseable {
     if (viewport == null) {
       return;
     }
-    requests.values().removeIf(s -> {
-      if (s.next > clock) { return false; }
-      s.seq = 0;
-      s.parts = null;
-      restartWanted();
-      return true;
-    });
-    if (retryWantedAt <= clock) { restartWanted(); }
+    var pending = requests.values().iterator();
+    while (pending.hasNext()) {
+      Slot slot = pending.next();
+      if (slot.next <= clock) {
+        pending.remove();
+        cancelNetwork(slot);
+        retry(slot);
+      }
+    }
+    pumpBuilds();
     requestTiles();
     tickCoverage();
-    if (clock % 10 == 0) { trimHistory(); }
+    if (clock % 10 == 0) {
+      trimHistory();
+    }
   }
 
   private void requestTiles() {
-    restoreCachedTiles();
-    if (workQueueFull()) { return; }
-    if (requests.size() < AtlasPackets.MAX_TILE_REQUESTS && clock % 2 == 0 && refreshTick != clock) {
+    requestLane(previews, PREVIEW_REQUESTS);
+    requestLane(overlays, OVERLAY_REQUESTS);
+    requestLane(details, DETAIL_REQUESTS);
+    if (clock % 2 == 0 && refreshTick != clock) {
       refreshTick = clock;
-      refreshTile();
-    }
-    while (wantedCursor < cacheCursor && !workQueueFull()
-        && requests.size() < AtlasPackets.MAX_TILE_REQUESTS) {
-      var tile = wanted.get(wantedCursor++);
-      var key = tile.key();
-      Slot s = slots.get(key);
-      if (s != null && (s.active() || reusable(s))) { continue; }
-      long[] mask = tile.region().mask;
-      // The first screenful starts with the tiles nearest the center while coverage is in flight.
-      boolean probe = mask == null && wantedCursor <= FIRST_TILES_WITHOUT_COVERAGE;
-      if (!probe && (mask == null || !AtlasCoverage.contains(mask, key))) { continue; }
-      if (s == null) { s = slots.computeIfAbsent(key, Slot::new); }
-      if (s.retryAt > clock) {
-        retryWantedAt = Math.min(retryWantedAt, s.retryAt);
-      } else {
-        request(s);
-      }
+      refresh(previews, PREVIEW_REQUESTS);
+      refresh(overlays, OVERLAY_REQUESTS);
+      refresh(details, DETAIL_REQUESTS);
     }
   }
 
-  private void restoreCachedTiles() {
-    // Leave room for local restores even when all network request slots are in use.
-    while (cacheCursor < wanted.size() && preparing + readyUploads.size() < MAX_LOCAL_WORK
-        && readyBytes < READY_BYTES) {
-      var key = wanted.get(cacheCursor++).key();
-      Slot slot = slots.get(key);
-      if (slot != null && (slot.active() || reusable(slot))) { continue; }
-      Prepared mesh = cache.mesh(key);
-      if (mesh != null) {
-        queueUpload(slots.computeIfAbsent(key, Slot::new), mesh);
-      } else {
-        var payload = cache.payload(key);
-        if (payload != null) {
-          prepare(slots.computeIfAbsent(key, Slot::new), payload.parts(), payload.version(),
-              payload.version().revision);
-        }
-      }
+  private void requestLane(List<Wanted> lane, int limit) {
+    if (lane.isEmpty()) {
+      return;
     }
-  }
-
-  private void refreshTile() {
-    Slot refresh = null;
-    for (var tile : wanted) {
-      Slot s = slots.get(tile.key());
-      if (s == null || !s.loaded || s.active() || s.next > clock || !reusable(s)) {
-        continue;
-      }
-      if (s.version.awaitingSurface) {
-        request(s);
+    int available = limit - inFlight(lane.getFirst().key);
+    for (var item : lane) {
+      if (available <= 0) {
         return;
       }
-      long[] mask = tile.region().mask;
-      if (s.empty && (mask == null || !AtlasCoverage.contains(mask, tile.key()))) { continue; }
-      if (refresh == null || s.next < refresh.next) { refresh = s; }
+      Slot slot = slots.get(item.key);
+      if (slot != null && (slot.active() || slot.reusable() || slot.retryAt > clock)) {
+        continue;
+      }
+      if (!canRequest(item)) {
+        continue;
+      }
+      if (slot == null) {
+        slot = slots.computeIfAbsent(item.key, Slot::new);
+        slot.wantedEpoch = epoch;
+      }
+      Payload payload = cache.payload(item.key);
+      if (payload != null) {
+        int bytes = AtlasTileCache.bytes(payload.parts());
+        if (wire(slot).reserve(bytes)) {
+          enqueue(slot, new Arrival(payload.parts(), bytes, payload.version(),
+              payload.version().revision));
+          available--;
+        }
+      } else {
+        request(slot);
+        available--;
+      }
     }
-    if (refresh != null && wantedCursor >= wanted.size()) { request(refresh); }
   }
 
-  private boolean workQueueFull() {
-    return requests.size() + preparing + readyUploads.size() >= MAX_IN_PROGRESS
-        || readyBytes >= READY_BYTES;
+  private int inFlight(AtlasTile.Key key) {
+    int count = 0;
+    for (var slot : requests.values()) {
+      if (sameLane(slot.key, key)) {
+        count++;
+      }
+    }
+    for (var slot : arrivals) {
+      if (sameLane(slot.key, key)) {
+        count++;
+      }
+    }
+    return count;
   }
 
-  private boolean reusable(Slot slot) {
-    return slot.empty || slot.resident;
+  private static boolean sameLane(AtlasTile.Key a, AtlasTile.Key b) {
+    return preview(a) && preview(b) || a.overlay() && b.overlay()
+        || a.lod() == AtlasLod.FULL && b.lod() == AtlasLod.FULL;
   }
 
-  private void restartWanted() {
-    wantedCursor = 0;
-    retryWantedAt = Long.MAX_VALUE;
+  private boolean canRequest(Wanted item) {
+    AtlasTile.Key key = item.key;
+    long[] mask = item.region.mask;
+    if (mask != null && !AtlasCoverage.contains(mask, key)) {
+      return false;
+    }
+    if (!key.overlay() && key.lod() == AtlasLod.SIXTEEN) {
+      return true;
+    }
+    Slot root = slots.get(key.atLod(AtlasLod.SIXTEEN));
+    return root != null && (root.reusable() || root.retryTicks > RETRY_TICKS)
+        && (mask != null || root.tile != null);
   }
 
-  private void updateWanted() {
-    var keys = viewport.requests();
-    List<Wanted> tiles = new ArrayList<>(keys.size());
+  private void refresh(List<Wanted> lane, int limit) {
+    if (lane.isEmpty() || inFlight(lane.getFirst().key) >= limit) {
+      return;
+    }
+    Slot next = null;
+    for (var item : lane) {
+      Slot slot = slots.get(item.key);
+      if (slot == null || slot.version == null || slot.active() || !slot.reusable()
+          || slot.next > clock || slot.retryAt > clock || slot.empty && !canRequest(item)) {
+        continue;
+      }
+      if (next == null || slot.next < next.next) {
+        next = slot;
+      }
+    }
+    if (next != null) {
+      request(next);
+    }
+  }
+
+  private void updateWanted(boolean wantOverlays) {
+    epoch++;
     var activeRegions = new LinkedHashSet<CoverageSlot>();
-    for (var key : keys) {
-      var region = regions.computeIfAbsent(AtlasCoverage.Key.at(key), CoverageSlot::new);
-      tiles.add(new Wanted(key, region));
-      activeRegions.add(region);
+    List<Wanted> coarse = new ArrayList<>();
+    addWanted(coarse, activeRegions, AtlasLod.SIXTEEN, false);
+    if (requestedLod == AtlasLod.EIGHT) {
+      addWanted(coarse, activeRegions, AtlasLod.EIGHT, false);
     }
-    wanted = tiles;
-    cacheCursor = 0;
-    restartWanted();
+    if (requestedLod.ordinal() <= AtlasLod.FOUR.ordinal()) {
+      addWanted(coarse, activeRegions, AtlasLod.FOUR, false);
+    }
+    previews = coarse;
+    if (requestedLod == AtlasLod.FULL) {
+      var fine = new ArrayList<Wanted>();
+      addWanted(fine, activeRegions, AtlasLod.FULL, false);
+      details = fine;
+    } else {
+      details = List.of();
+    }
+    if (wantOverlays) {
+      var labels = new ArrayList<Wanted>();
+      addWanted(labels, activeRegions, AtlasLod.EIGHT, true);
+      overlays = labels;
+    } else {
+      overlays = List.of();
+    }
     wantedRegions = List.copyOf(activeRegions);
     var history = regions.values().iterator();
-    while (regions.size() > MAX_CACHED_REGIONS && history.hasNext()) {
+    while (history.hasNext() && regions.size() > MAX_CACHED_REGIONS) {
       var region = history.next();
-      if (region.seq == 0 && !activeRegions.contains(region)) { history.remove(); }
+      if (region.seq == 0 && !activeRegions.contains(region)) {
+        history.remove();
+      }
+    }
+    cancelObsolete();
+  }
+
+  private void addWanted(List<Wanted> wanted, LinkedHashSet<CoverageSlot> activeRegions,
+                         AtlasLod level, boolean overlay) {
+    for (var key : viewport.requests(level, overlay)) {
+      var region = regions.computeIfAbsent(AtlasCoverage.Key.at(key), CoverageSlot::new);
+      activeRegions.add(region);
+      wanted.add(new Wanted(key, region));
+      var slot = slots.get(key);
+      if (slot != null) {
+        slot.wantedEpoch = epoch;
+      }
+    }
+  }
+
+  private boolean wanted(Slot slot) {
+    return slot.wantedEpoch == epoch;
+  }
+
+  private void cancelObsolete() {
+    var pending = requests.values().iterator();
+    while (pending.hasNext()) {
+      Slot slot = pending.next();
+      if (!wanted(slot)) {
+        pending.remove();
+        cancelNetwork(slot);
+      }
+    }
+    arrivals.removeIf(slot -> {
+      if (wanted(slot)) {
+        return false;
+      }
+      releaseArrival(slot);
+      return true;
+    });
+    ready.removeIf(slot -> {
+      if (wanted(slot)) {
+        return false;
+      }
+      discardReady(slot);
+      return true;
+    });
+    for (var slot : slots.values()) {
+      if (!wanted(slot) && slot.job != null) {
+        slot.job.cancelled = true;
+      }
+      if (slot.tile != null && (!viewport.includes(slot.key)
+          || slot.key.overlay() && !overlaysEnabled)) {
+        releaseResident(slot);
+        selectionDirty = true;
+      }
     }
   }
 
   private void tickCoverage() {
     coverageRequests.values().removeIf(region -> {
-      if (region.next > clock) { return false; }
+      if (region.next > clock) {
+        return false;
+      }
       region.seq = 0;
       return true;
     });
-    if (coverageRequests.size() >= AtlasPackets.MAX_COVERAGE_REQUESTS) { return; }
+    if (coverageRequests.size() >= AtlasPackets.MAX_COVERAGE_REQUESTS) {
+      return;
+    }
     CoverageSlot refresh = null;
     for (var region : wantedRegions) {
-      if (region.seq != 0 || region.next > clock) { continue; }
+      if (region.seq != 0 || region.next > clock) {
+        continue;
+      }
       if (region.mask == null) {
         requestCoverage(region);
-        if (coverageRequests.size() >= AtlasPackets.MAX_COVERAGE_REQUESTS) { return; }
+        if (coverageRequests.size() >= AtlasPackets.MAX_COVERAGE_REQUESTS) {
+          return;
+        }
       } else if (refresh == null || region.next < refresh.next) {
         refresh = region;
       }
     }
-    if (refresh != null && clock % 10 == 0) { requestCoverage(refresh); }
+    if (refresh != null && clock % 10 == 0) {
+      requestCoverage(refresh);
+    }
   }
 
   private void requestCoverage(CoverageSlot region) {
-    region.seq = SEQUENCE.incrementAndGet();
+    region.seq = sequence();
     region.next = clock + 100;
     coverageRequests.put(region.seq, region);
     ClientNetBridge.requestAtlasCoverage(new AtlasPackets.CoverageRequest(region.seq, region.key));
@@ -281,296 +435,442 @@ final class AtlasScene implements AutoCloseable {
       if (coverage.retry()) {
         region.next = clock + 10;
       } else {
-        if (!Arrays.equals(region.mask, coverage.mask())) { restartWanted(); }
         region.mask = coverage.mask();
-        region.next = clock + REFRESH_TICKS;
+        region.next = clock + COVERAGE_REFRESH_TICKS;
       }
     }
   }
 
-  private void request(Slot s) {
-    int seq = SEQUENCE.incrementAndGet();
-    s.seq = seq;
-    s.next = clock + 160;
-    s.parts = null;
-    s.received = 0;
-    requests.put(seq, s);
-    s.requestRevision = s.version != null && reusable(s)
-        ? s.version.revision : AtlasPackets.NO_REVISION;
-    ClientNetBridge.requestAtlas(new AtlasPackets.Request(seq, s.key, s.requestRevision));
+  private static int sequence() {
+    int next = SEQUENCE.incrementAndGet();
+    return next == 0 ? SEQUENCE.incrementAndGet() : next;
+  }
+
+  private void request(Slot slot) {
+    int seq = sequence();
+    slot.seq = seq;
+    slot.next = clock + 160;
+    requests.put(seq, slot);
+    slot.requestRevision = slot.version != null && slot.reusable()
+        ? slot.version.revision : AtlasPackets.NO_REVISION;
+    ClientNetBridge.requestAtlas(new AtlasPackets.Request(seq, slot.key, slot.requestRevision));
   }
 
   void accept(AtlasPackets.Part part) {
-    int seq = part.seq();
-    Slot s = requests.get(seq);
-    if (s == null) { return; }
-    if (part.retry()) {
-      releaseRequest(s);
-      retry(s);
+    Slot slot = requests.get(part.seq());
+    if (slot == null) {
       return;
     }
-    if (part.unchanged()) {
-      releaseRequest(s);
-      if (s.version != null && s.version.revision == s.requestRevision) {
-        validated(s);
-        if (!reusable(s)) {
-          restartRestore();
-        }
+    if (part.retry() || part.unchanged()) {
+      requests.remove(slot.seq);
+      resetRequest(slot);
+      if (part.unchanged() && slot.version != null && slot.version.revision == slot.requestRevision
+          && slot.reusable()) {
+        validated(slot, slot.version);
       } else {
-        retry(s);
+        retry(slot);
       }
       return;
     }
-    if (s.parts == null) {
-      s.parts = new byte[part.count()][];
-      s.responseRevision = part.revision();
+    if (slot.parts == null) {
+      int bytes = 64 + part.count() * 32
+          + (part.count() == 1 ? part.bytes().length : part.count() * AtlasPackets.PART);
+      if (!wire(slot).reserve(bytes)) {
+        requests.remove(slot.seq);
+        cancelNetwork(slot);
+        retry(slot);
+        return;
+      }
+      slot.wireBytes = bytes;
+      slot.parts = new byte[part.count()][];
+      slot.responseRevision = part.revision();
     }
-    if (s.responseRevision != part.revision() || s.parts.length != part.count()
-        || s.parts[part.index()] != null) {
+    if (slot.responseRevision != part.revision() || slot.parts.length != part.count()
+        || slot.parts[part.index()] != null) {
       return;
     }
-    s.parts[part.index()] = part.bytes();
-    if (++s.received != s.parts.length) { return; }
-    byte[][] chunks = s.parts;
-    releaseRequest(s);
-    prepare(s, chunks, null, s.responseRevision);
-  }
-
-  private void releaseRequest(Slot s) {
-    requests.remove(s.seq);
-    s.seq = 0;
-    s.parts = null;
-  }
-
-  private void prepare(Slot s, byte[][] chunks, Version cached, long revision) {
-    s.preparing = true;
-    preparing++;
-    var mc = Minecraft.getInstance();
-    Version previous = cached == null && reusable(s) ? s.version : null;
-    meshes.execute(() -> {
-      try {
-        CRC32C hash = cached == null ? new CRC32C() : null;
-        if (hash != null) {
-          for (byte[] bytes : chunks) {
-            hash.update(bytes);
-          }
-        }
-        long checksum = hash == null ? cached.checksum : hash.getValue();
-        if (previous != null && checksum == previous.checksum) {
-          mc.execute(() -> {
-            if (finishPreparing(s)) {
-              previous.revision = revision;
-              cache.rememberPayload(s.key, previous, chunks);
-              validated(s);
-              if (!reusable(s)) {
-                restartRestore();
-              }
-            }
-          });
-          return;
-        }
-        AtlasTile tile;
-        try (var in = AtlasTileCache.open(chunks)) {
-          tile = AtlasTile.read(s.key, in);
-          if (in.read() != -1) { throw new IOException("Trailing map data"); }
-        }
-        AtlasMesh mesh = AtlasMesh.build(tile, materials);
-        Arrays.fill(tile.details, null);
-        int[] roads = AtlasRoadMesh.build(tile);
-        Version version = cached == null ? new Version(revision, checksum, tile.awaitingSurface)
-            : cached;
-        Prepared data = new Prepared(version, mesh.drawable() ? tile : null, mesh, roads);
-        mc.execute(() -> {
-          if (!finishPreparing(s)) { return; }
-          if (viewport.includes(s.key)) {
-            queueUpload(s, data);
-          } else {
-            replaceVersion(s, version);
-          }
-          if (cached == null) {
-            validated(s);
-            cache.remember(s.key, data, chunks);
-          } else {
-            cache.rememberMesh(s.key, data);
-          }
-        });
-      } catch (IOException | RuntimeException invalid) {
-        LoggerFactory.getLogger("roadweaver").debug("读取地图响应失败", invalid);
-        mc.execute(() -> {
-          if (!finishPreparing(s)) { return; }
-          if (cached != null) { cache.forget(s.key); }
-          retry(s);
-        });
-      }
-    });
-  }
-
-  private boolean finishPreparing(Slot s) {
-    if (closed) { return false; }
-    s.preparing = false;
-    preparing--;
-    return true;
-  }
-
-  private void queueUpload(Slot s, Prepared data) {
-    replaceVersion(s, data.version());
-    s.next = s.version.refreshAt;
-    s.ready = data;
-    s.terrainOffset = 0;
-    s.roadOffset = 0;
-    readyBytes += data.uploadBytes();
-    readyUploads.add(s);
-  }
-
-  private void replaceVersion(Slot slot, Version version) {
-    if (slot.version != null && slot.version.checksum != version.checksum) {
-      if (slot.resident) {
-        redraw = true;
-        gpu.remove(slot.key);
-      }
-      slot.empty = false;
+    slot.parts[part.index()] = part.bytes();
+    if (++slot.received == slot.parts.length) {
+      requests.remove(slot.seq);
+      enqueue(slot, new Arrival(slot.parts, slot.wireBytes, null, slot.responseRevision));
+      slot.wireBytes = 0;
+      resetRequest(slot);
+      pumpBuilds();
     }
-    slot.version = version;
   }
 
-  private void restartRestore() {
-    cacheCursor = 0;
-    restartWanted();
+  private void cancelNetwork(Slot slot) {
+    ClientNetBridge.cancelAtlas(new AtlasPackets.Cancel(slot.seq));
+    resetRequest(slot);
   }
 
-  private void retry(Slot s) {
-    s.next = s.retryAt = clock + s.retryTicks;
-    s.retryTicks = Math.min(s.retryTicks * 2, 80);
-    restartWanted();
+  private void resetRequest(Slot slot) {
+    wire(slot).release(slot.wireBytes);
+    slot.wireBytes = 0;
+    slot.seq = 0;
+    slot.parts = null;
+    slot.received = 0;
   }
 
-  private void validated(Slot s) {
-    s.retryTicks = RETRY_TICKS;
-    s.retryAt = 0;
-    s.next = clock + (s.version.awaitingSurface ? SURFACE_REFRESH_TICKS : REFRESH_TICKS);
-    s.version.refreshAt = s.next;
+  private void enqueue(Slot slot, Arrival arrival) {
+    slot.arrival = arrival;
+    arrivals.add(slot);
+  }
+
+  private void releaseArrival(Slot slot) {
+    wire(slot).release(slot.arrival.bytes());
+    slot.arrival = null;
+  }
+
+  private void pumpBuilds() {
+    pumpBuilds(true, false);
+    pumpBuilds(false, true);
+    pumpBuilds(false, false);
+  }
+
+  private void pumpBuilds(boolean coarse, boolean overlay) {
+    var queue = arrivals.iterator();
+    while (queue.hasNext()) {
+      Slot slot = queue.next();
+      if (preview(slot.key) != coarse || slot.key.overlay() != overlay) {
+        continue;
+      }
+      int amount = coarse ? 2 * MIB : overlay ? 5 * MIB : 20 * MIB;
+      if (!work(slot).reserve(amount)) {
+        return;
+      }
+      var job = new Job(slot.arrival, amount);
+      slot.arrival = null;
+      queue.remove();
+      slot.job = job;
+      Version previous = slot.reusable() ? slot.version : null;
+      var workers = coarse ? previewMeshes : detailMeshes;
+      workers.execute(() -> prepare(slot, job, previous));
+    }
+  }
+
+  private void prepare(Slot slot, Job job, Version previous) {
+    var client = Minecraft.getInstance();
+    var arrival = job.arrival;
+    try {
+      if (job.cancelled) {
+        client.execute(() -> finish(slot, job, null, null));
+        return;
+      }
+      Version cached = arrival.cached();
+      long checksum = cached == null ? checksum(arrival.parts()) : cached.checksum;
+      if (previous != null && checksum == previous.checksum) {
+        client.execute(() -> finish(slot, job, null, previous));
+        return;
+      }
+      AtlasTile tile;
+      int decodedLimit = slot.key.overlay() ? 3 * MIB : 4 * MIB;
+      try (var in = AtlasTileCache.open(arrival.parts())) {
+        tile = AtlasTile.read(slot.key, in, decodedLimit);
+        if (in.read() != -1) {
+          throw new IOException("地图瓦片包含多余数据");
+        }
+      }
+      if (job.cancelled) {
+        client.execute(() -> finish(slot, job, null, null));
+        return;
+      }
+      int maxWords = (preview(slot.key) ? MIB : 6 * MIB) / Integer.BYTES;
+      var mesh = AtlasMesh.build(tile, materials, maxWords);
+      Arrays.fill(tile.details, null);
+      var version = cached == null ? new Version(arrival.revision(), checksum, tile.awaitingSurface)
+          : cached;
+      var data = new Prepared(version, tile, mesh, AtlasRoadMesh.build(tile));
+      client.execute(() -> finish(slot, job, data, null));
+    } catch (IOException | RuntimeException invalid) {
+      LOG.debug("读取地图瓦片失败 {}", slot.key, invalid);
+      client.execute(() -> finish(slot, job, null, null));
+    }
+  }
+
+  private static long checksum(byte[][] parts) {
+    var hash = new CRC32C();
+    for (var bytes : parts) {
+      hash.update(bytes);
+    }
+    return hash.getValue();
+  }
+
+  private void finish(Slot slot, Job job, Prepared data, Version unchanged) {
+    var arrival = job.arrival;
+    slot.job = null;
+    work(slot).release(job.work);
+    wire(slot).release(arrival.bytes());
+    if (closed || job.cancelled || !wanted(slot)) {
+      return;
+    }
+    if (unchanged != null) {
+      unchanged.revision = arrival.revision();
+      cache.remember(slot.key, unchanged, arrival.parts());
+      validated(slot, unchanged);
+    } else if (data != null && work(slot).reserve(data.uploadBytes() + data.decodedBytes())) {
+      if (arrival.cached() == null) {
+        validated(slot, data.version());
+        cache.remember(slot.key, data.version(), arrival.parts());
+      }
+      slot.ready = data;
+      slot.readyBytes = data.uploadBytes() + data.decodedBytes();
+      ready.add(slot);
+    } else {
+      if (arrival.cached() != null) {
+        cache.forget(slot.key);
+      }
+      retry(slot);
+    }
+    pumpBuilds();
+  }
+
+  private static boolean preview(AtlasTile.Key key) {
+    return key.lod() != AtlasLod.FULL && !key.overlay();
+  }
+
+  private AtlasResidency wire(Slot slot) {
+    return preview(slot.key) ? previewWire : detailWire;
+  }
+
+  private AtlasResidency work(Slot slot) {
+    return preview(slot.key) ? previewWork : detailWork;
+  }
+
+  private void retry(Slot slot) {
+    slot.next = slot.retryAt = clock + slot.retryTicks;
+    slot.retryTicks = Math.min(slot.retryTicks * 2, 80);
+  }
+
+  private void validated(Slot slot, Version version) {
+    slot.retryTicks = RETRY_TICKS;
+    slot.retryAt = 0;
+    int interval = version.awaitingSurface ? SURFACE_REFRESH_TICKS : REFRESH_TICKS;
+    version.refreshAt = clock + interval;
+    slot.next = version.refreshAt;
   }
 
   void render(GuiGraphicsExtractor graphics, Minecraft mc, AtlasCamera camera, int width,
-              int height, boolean roads, int minY, int maxY) {
-    int tw = mc.getWindow().getWidth();
-    int th = mc.getWindow().getHeight();
+      int height, int bottom, boolean roads, boolean places, int minY, int maxY, float partial) {
+    int tw = mc.getWindow().getWidth(), th = mc.getWindow().getHeight();
     if (tw < 1 || th < 1 || width < 1 || height < 1) {
       return;
     }
-    var next = new Frame(camera.x, camera.y, camera.z, camera.scale, camera.angle(),
-        camera.tilt(), width, height, roads);
-    boolean cameraChanged = !next.equals(frame);
+    AtlasLod nextLod = camera.currentLod(lod, width, height);
     boolean resized = canvas.resize(tw, th);
-    if (viewport == null || viewportTick != clock) {
+    boolean pipelinesChanged = canvas.updatePipelines();
+    AtlasLod want = camera.requestLod(nextLod, width, height, System.nanoTime());
+    boolean wantOverlays = roads || places;
+    if (viewportTick != clock || nextLod != lod || want != requestedLod
+        || wantOverlays != overlaysEnabled) {
       var footprint = AtlasViewport.of(camera, width, height, minY, maxY);
-      if (!footprint.equals(viewport)) {
+      if (nextLod != lod || want != requestedLod || !footprint.equals(viewport)
+          || wantOverlays != overlaysEnabled) {
+        var bounds = footprint.bounds(AtlasTile.SIZE);
+        selectionDirty |= nextLod != lod || !bounds.equals(selectionBounds)
+            || frame != null && (frame.pitch == Math.PI / 2) != camera.overhead;
+        selectionBounds = bounds;
+        lod = nextLod;
+        requestedLod = want;
         viewport = footprint;
-        updateWanted();
-        gpu.trim(viewport::includes);
+        overlaysEnabled = wantOverlays;
+        updateWanted(wantOverlays);
+        requestTiles();
+        tickCoverage();
       }
       viewportTick = clock;
     }
-    restoreCachedTiles();
-    uploadReady(camera, width, height);
-    if (cameraChanged || resized || redraw) {
+    uploadReady();
+    var next = new Frame(camera.x, camera.y, camera.z, camera.scale, camera.angle(),
+        camera.tilt(), width, height, roads, places);
+    if (selectionDirty) {
+      rebuildSelection(camera.overhead);
+      redraw = true;
+    }
+    if (resized || pipelinesChanged || redraw || !next.equals(frame)) {
       visible.clear();
-      batch.clear();
-      gpu.forEach(slot -> {
-        if (onScreen(slot, camera, width, height)) {
-          batch.add(slot);
+      for (var slot : slots.values()) {
+        if (slot.tile != null && (slot.key.overlay() || !slot.drawn.isEmpty())
+            && onScreen(slot, camera, width, height)) {
           visible.add(slot);
         }
-      });
-      canvas.draw(batch, camera, width, height, roads, true);
-      canvas.composite();
+      }
+      if (seamDraw != null) {
+        int x = selection.originX();
+        int z = selection.originZ();
+        camera.transform(seamMatrix, x, z, width, height);
+      }
+      canvas.draw(visible, camera, width, height, roads, seamDraw, seamTransform);
       redraw = false;
       frame = next;
-    } else if (!batch.isEmpty()) {
-      visible.addAll(batch);
-      canvas.draw(batch, camera, width, height, roads, false);
-      canvas.composite();
     }
-    batch.clear();
-    requestTiles();
-    canvas.blit(graphics, width, height);
+    pumpBuilds();
+    canvas.blit(graphics, mc, camera, width, height, bottom, partial);
   }
 
-  private void uploadReady(AtlasCamera camera, int width, int height) {
-    int remaining = UPLOAD_BYTES_PER_FRAME / Integer.BYTES;
+  private void rebuildSelection(boolean overhead) {
+    selection.update(viewport, lod, slots.values());
+    for (var slot : slots.values()) {
+      if (slot.tile != null && !slot.key.overlay() && !wanted(slot) && slot.drawn.isEmpty()) {
+        releaseResident(slot);
+      }
+    }
+    releaseSeams();
+    if (!overhead) {
+      buildSeams();
+    }
+    selectionDirty = false;
+  }
+
+  private void buildSeams() {
+    var mesh = selection.seams();
+    int length = mesh.data.size();
+    long bytes = (long) length * Integer.BYTES;
+    if (length == 0 || !gpu.reserve(bytes)) {
+      return;
+    }
+    seamBytes = bytes;
+    try {
+      seamDraw = AtlasCanvas.allocate(length, mesh.faceCount(), 0);
+      AtlasCanvas.upload(seamDraw.terrain(), mesh.data.elements(), 0, length);
+    } catch (RuntimeException failed) {
+      releaseSeams();
+      LOG.debug("上传地图接缝失败", failed);
+    }
+  }
+
+  private void releaseSeams() {
+    if (seamDraw != null) {
+      seamDraw.close();
+      seamDraw = null;
+    }
+    gpu.release(seamBytes);
+    seamBytes = 0;
+  }
+
+  private void uploadReady() {
+    int remaining = UPLOAD_WORDS;
+    remaining = uploadLane(remaining, true, false);
+    remaining = uploadLane(remaining, false, true);
+    uploadLane(remaining, false, false);
+  }
+
+  private int uploadLane(int remaining, boolean coarse, boolean overlay) {
     int uploads = 0;
-    var pending = readyUploads.iterator();
-    while (pending.hasNext() && uploads < 6 && remaining >= AtlasRoadMesh.WORDS_PER_LINE) {
+    var pending = ready.iterator();
+    while (pending.hasNext() && uploads < 8 && remaining >= AtlasRoadMesh.WORDS_PER_LINE) {
       Slot slot = pending.next();
-      var data = slot.ready;
-      var mesh = data.mesh();
-      slot.minY = mesh.minY();
-      slot.maxY = mesh.maxY();
-      if (data.uploadBytes() > 0 && !viewport.includes(slot.key)) {
-        slot.releaseGeometry();
-        clearReady(slot, data);
-        pending.remove();
-        restartRestore();
+      if (preview(slot.key) != coarse || slot.key.overlay() != overlay) {
         continue;
       }
-      int faces = AtlasMesh.WORDS_PER_FACE;
-      int segments = AtlasRoadMesh.WORDS_PER_LINE;
-      int terrain = Math.min(mesh.words().length - slot.terrainOffset, remaining / faces * faces);
-      int roads = Math.min(data.roads().length - slot.roadOffset,
-          (remaining - terrain) / segments * segments);
-      if (terrain + roads > 0) {
-        slot.geometry.add(upload(slot, data, terrain, roads));
+      Prepared data = slot.ready;
+      try {
+        if (!allocate(slot, data)) {
+          discardReady(slot);
+          pending.remove();
+          slot.retryAt = clock + SURFACE_REFRESH_TICKS * 2;
+          continue;
+        }
+        int terrain = Math.min(data.mesh().words().length - slot.terrainOffset,
+            Math.min(UPLOAD_CHUNK_WORDS, remaining) / AtlasMesh.WORDS_PER_FACE
+                * AtlasMesh.WORDS_PER_FACE);
+        int roads = Math.min(data.roads().length - slot.roadOffset,
+            (remaining - terrain) / AtlasRoadMesh.WORDS_PER_LINE * AtlasRoadMesh.WORDS_PER_LINE);
+        AtlasCanvas.upload(slot.uploading.terrain(), data.mesh().words(), slot.terrainOffset,
+            terrain);
+        AtlasCanvas.upload(slot.uploading.roads(), data.roads(), slot.roadOffset, roads);
         slot.terrainOffset += terrain;
         slot.roadOffset += roads;
         remaining -= terrain + roads;
         uploads++;
-      }
-      if (slot.terrainOffset == mesh.words().length && slot.roadOffset == data.roads().length) {
-        clearReady(slot, data);
-        pending.remove();
-        slot.loaded = true;
-        slot.empty = !mesh.drawable();
-        if (!slot.empty) {
-          slot.resident = true;
-          gpu.add(slot.key, slot, data.uploadBytes());
-          if (onScreen(slot, camera, width, height)) {
-            batch.add(slot);
-          }
+        if (slot.terrainOffset == data.mesh().words().length
+            && slot.roadOffset == data.roads().length) {
+          install(slot, data);
+          pending.remove();
         }
+      } catch (RuntimeException failed) {
+        LOG.debug("上传地图瓦片失败 {}", slot.key, failed);
+        discardReady(slot);
+        pending.remove();
+        retry(slot);
       }
     }
-    if (uploads > 0) {
-      gpu.trim(viewport::includes);
-    }
+    return remaining;
   }
 
-  private static AtlasCanvas.Draw upload(Slot slot, Prepared data, int terrain, int roads) {
-    var mesh = data.mesh();
-    int firstFace = slot.terrainOffset / AtlasMesh.WORDS_PER_FACE;
-    int faces = terrain / AtlasMesh.WORDS_PER_FACE;
-    int opaque = Math.clamp(mesh.opaqueFaces() - firstFace, 0, faces);
-    GpuBuffer buffer = AtlasCanvas.upload(
-        "RoadWeaver terrain", mesh.words(), slot.terrainOffset, terrain);
+  private boolean allocate(Slot slot, Prepared data) {
+    if (slot.uploading != null) {
+      return true;
+    }
+    long bytes = data.uploadBytes(), cpuBytes = data.decodedBytes();
+    long gpuReserve = SEAM_GPU_RESERVE + (preview(slot.key) ? 0 : COARSE_GPU_RESERVE);
+    long cpuReserve = preview(slot.key) ? 0 : COARSE_CPU_RESERVE;
+    if (!gpu.fits(bytes + gpuReserve) || !decoded.fits(cpuBytes + cpuReserve)) {
+      return false;
+    }
+    gpu.reserve(bytes);
+    decoded.reserve(cpuBytes);
     try {
-      GpuBuffer roadBuffer = AtlasCanvas.upload(
-          "RoadWeaver roads", data.roads(), slot.roadOffset, roads);
-      return new AtlasCanvas.Draw(buffer, faces, opaque,
-          roadBuffer, roads / AtlasRoadMesh.WORDS_PER_LINE);
+      slot.uploading = AtlasCanvas.allocate(data.mesh().words().length,
+          data.mesh().opaqueFaces(), data.roads().length);
+      return true;
     } catch (RuntimeException failure) {
-      if (buffer != null) {
-        buffer.close();
-      }
+      gpu.release(bytes);
+      decoded.release(cpuBytes);
       throw failure;
     }
   }
 
-  private void clearReady(Slot slot, Prepared data) {
-    readyBytes -= data.uploadBytes();
+  private void install(Slot slot, Prepared data) {
+    releaseResident(slot);
+    slot.draw = slot.uploading;
+    slot.uploading = null;
+    slot.gpuBytes = data.uploadBytes();
+    slot.decodedBytes = data.decodedBytes();
+    slot.minY = data.mesh().minY();
+    slot.maxY = data.mesh().maxY();
+    slot.sections = data.mesh().sections();
+    slot.coverage = data.mesh().coverage();
+    slot.empty = !data.mesh().drawable();
+    slot.tile = slot.empty ? null : data.tile();
+    slot.version = data.version();
+    slot.next = data.version().refreshAt;
+    discardReady(slot);
+    selectionDirty = true;
+    redraw = true;
+  }
+
+  private void discardReady(Slot slot) {
+    if (slot.uploading != null) {
+      gpu.release(slot.ready.uploadBytes());
+      decoded.release(slot.ready.decodedBytes());
+      slot.uploading.close();
+      slot.uploading = null;
+    }
+    work(slot).release(slot.readyBytes);
     slot.ready = null;
+    slot.readyBytes = 0;
+    slot.terrainOffset = 0;
+    slot.roadOffset = 0;
+  }
+
+  private void releaseResident(Slot slot) {
+    if (slot.draw != null) {
+      slot.draw.close();
+      slot.draw = null;
+    }
+    gpu.release(slot.gpuBytes);
+    decoded.release(slot.decodedBytes);
+    slot.gpuBytes = 0;
+    slot.decodedBytes = 0;
+    slot.tile = null;
+    slot.sections = null;
+    slot.coverage = null;
+    slot.drawn.clear();
   }
 
   private static boolean onScreen(Slot slot, AtlasCamera camera, int width, int height) {
-    return camera.onScreen(slot.key.minX(), slot.key.minZ(), AtlasTile.SIZE, slot.minY,
+    return camera.onScreen(slot.key.minX(), slot.key.minZ(), slot.key.span(), slot.minY,
         slot.maxY, width, height);
   }
 
@@ -578,16 +878,13 @@ final class AtlasScene implements AutoCloseable {
     if (Math.abs((long) x) > 30_000_000 || Math.abs((long) z) > 30_000_000) {
       return null;
     }
-    var key = AtlasTile.Key.at(x, z);
-    Slot slot = slots.get(key);
-    return slot == null || slot.empty ? null : cache.columns(key);
+    return selection.at(x, z);
   }
 
   void forEachMarker(Consumer<AtlasTile.Marker> sink) {
     for (Slot slot : visible) {
-      var data = cache.overlays(slot.key);
-      if (data != null && slot.resident) {
-        data.markers().forEach(sink);
+      if (slot.key.overlay() && slot.tile != null) {
+        slot.tile.markers.forEach(sink);
       }
     }
   }
@@ -595,19 +892,19 @@ final class AtlasScene implements AutoCloseable {
   void forEachRoadNear(AtlasCamera camera, int width, int height, double x, double y,
                        Consumer<AtlasTile.Line> sink) {
     for (Slot slot : visible) {
-      double cx = slot.key.minX() + AtlasTile.SIZE * .5;
-      double cz = slot.key.minZ() + AtlasTile.SIZE * .5;
-      double size = camera.scale * (AtlasTile.SIZE * .75 + 1) + 8;
-      double heightRange = size * Math.sin(camera.tilt())
-          + camera.scale * (slot.maxY - slot.minY) * .5 * Math.cos(camera.tilt());
-      if (Math.abs(camera.screenX(cx, cz, width) - x) > size
-          || Math.abs(camera.screenY(cx, (slot.minY + slot.maxY) * .5, cz, height) - y)
-              > heightRange) {
+      if (!slot.key.overlay() || slot.tile == null) {
         continue;
       }
-      var data = cache.overlays(slot.key);
-      if (data != null && slot.resident) {
-        data.roads().forEach(sink);
+      double span = slot.key.span();
+      double cx = slot.key.minX() + span * .5;
+      double cz = slot.key.minZ() + span * .5;
+      double size = camera.scale * (span * .75 + 1) + 8;
+      double heightRange = size * Math.sin(camera.tilt())
+          + camera.scale * (slot.maxY - slot.minY) * .5 * Math.cos(camera.tilt());
+      if (Math.abs(camera.screenX(cx, cz, width) - x) <= size
+          && Math.abs(camera.screenY(cx, (slot.minY + slot.maxY) * .5, cz, height) - y)
+              <= heightRange) {
+        slot.tile.roads.forEach(sink);
       }
     }
   }
@@ -615,15 +912,15 @@ final class AtlasScene implements AutoCloseable {
   private void trimHistory() {
     int offscreen = 0;
     for (Slot slot : slots.values()) {
-      if (!slot.active() && !slot.resident && !viewport.includes(slot.key)) {
+      if (!wanted(slot) && !slot.active() && slot.tile == null) {
         offscreen++;
       }
     }
-    var iterator = slots.values().iterator();
-    while (iterator.hasNext() && offscreen > MAX_OFFSCREEN_TILES) {
-      Slot slot = iterator.next();
-      if (!slot.active() && !slot.resident && !viewport.includes(slot.key)) {
-        iterator.remove();
+    var history = slots.values().iterator();
+    while (history.hasNext() && offscreen > MAX_IDLE_SLOTS) {
+      var slot = history.next();
+      if (!wanted(slot) && !slot.active() && slot.tile == null) {
+        history.remove();
         offscreen--;
       }
     }
@@ -632,18 +929,34 @@ final class AtlasScene implements AutoCloseable {
   @Override
   public void close() {
     closed = true;
-    meshes.shutdownNow();
-    gpu.clear();
+    for (var slot : requests.values()) {
+      if (Minecraft.getInstance().getConnection() != null) {
+        cancelNetwork(slot);
+      } else {
+        resetRequest(slot);
+      }
+    }
+    for (var slot : slots.values()) {
+      if (slot.job != null) {
+        slot.job.cancelled = true;
+        slot.job = null;
+      }
+      releaseResident(slot);
+    }
+    previewMeshes.shutdownNow();
+    detailMeshes.shutdownNow();
+    releaseSeams();
+    ready.forEach(this::discardReady);
+    ready.clear();
+    arrivals.forEach(this::releaseArrival);
+    arrivals.clear();
     canvas.close();
     slots.clear();
     cache.clear();
     requests.clear();
     regions.clear();
     coverageRequests.clear();
-    readyUploads.forEach(Slot::releaseGeometry);
-    readyUploads.clear();
     visible.clear();
-    batch.clear();
   }
 }
 

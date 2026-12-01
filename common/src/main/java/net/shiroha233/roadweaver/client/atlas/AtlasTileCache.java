@@ -9,11 +9,10 @@ import java.io.IOException;
 import java.io.SequenceInputStream;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.List;
 import java.util.zip.GZIPInputStream;
 import net.shiroha233.roadweaver.map.atlas.AtlasTile;
 
-/** 保留原分辨率的瓦片历史，并为远景拾取单独缓存地表列和标注。 */
+/** 保存压缩回包，重新进入视口时可在后台恢复瓦片。 */
 final class AtlasTileCache {
   static final class Version {
     long revision;
@@ -28,17 +27,9 @@ final class AtlasTileCache {
     }
   }
 
-  record Overlays(List<AtlasTile.Marker> markers, List<AtlasTile.Line> roads) {
-    int cacheWeight() {
-      return 64 + markers.size() * 128 + roads.size() * 64;
-    }
-  }
-
   record Payload(Version version, byte[][] parts) {
     int cacheWeight() {
-      int bytes = 64;
-      for (byte[] part : parts) { bytes += part.length + 24; }
-      return Math.max(8192, bytes);
+      return Math.max(512, bytes(parts));
     }
   }
 
@@ -47,56 +38,36 @@ final class AtlasTileCache {
       return ((long) mesh.words().length + roads.length) * Integer.BYTES;
     }
 
-    int cacheWeight() {
-      long data = tile == null ? 0 : tile.source.length * 11L
-          + tile.markers.size() * 128L + tile.roads.size() * 64L;
-      return (int) Math.min(Integer.MAX_VALUE, Math.max(512, uploadBytes() + data));
+    long decodedBytes() {
+      if (!mesh.drawable()) {
+        return 0;
+      }
+      long size = 512 + tile.source.length * 11L + mesh.sections().length * 4L
+          + (long) mesh.coverage().length * Integer.BYTES + tile.roads.size() * 96L;
+      for (var marker : tile.markers) {
+        size += 128L + (marker.name().length() + marker.status().length()) * 2L;
+      }
+      return size;
     }
   }
 
   private final Cache<AtlasTile.Key, Payload> payloads;
-  private final Cache<AtlasTile.Key, Prepared> meshes;
-  private final Cache<AtlasTile.Key, AtlasTile> picks = CacheBuilder.newBuilder()
-      .maximumSize(128).build();
-  private final Cache<AtlasTile.Key, Overlays> overlays = CacheBuilder.newBuilder()
-      .maximumWeight(16L << 20)
-      .weigher((AtlasTile.Key key, Overlays value) -> value.cacheWeight()).build();
 
-  AtlasTileCache(long payloadBytes, long meshBytes) {
+  AtlasTileCache(long payloadBytes) {
     payloads = CacheBuilder.newBuilder().concurrencyLevel(1).maximumWeight(payloadBytes)
         .weigher((AtlasTile.Key key, Payload payload) -> payload.cacheWeight()).build();
-    meshes = CacheBuilder.newBuilder().concurrencyLevel(1).maximumWeight(meshBytes)
-        .weigher((AtlasTile.Key key, Prepared mesh) -> mesh.cacheWeight()).build();
   }
 
-  Prepared mesh(AtlasTile.Key key) { return meshes.getIfPresent(key); }
-
-  Payload payload(AtlasTile.Key key) { return payloads.getIfPresent(key); }
-
-  AtlasTile columns(AtlasTile.Key key) {
-    var prepared = mesh(key);
-    if (prepared != null) {
-      return prepared.tile();
-    }
-    var pick = picks.getIfPresent(key);
-    if (pick != null) {
-      return pick;
-    }
-    var payload = payload(key);
-    if (payload == null) {
-      return null;
-    }
-    try (var input = open(payload.parts())) {
-      pick = AtlasTile.readColumns(key, input);
-      picks.put(key, pick);
-      return pick;
-    } catch (IOException failure) {
-      return null;
-    }
+  Payload payload(AtlasTile.Key key) {
+    return payloads.getIfPresent(key);
   }
 
-  Overlays overlays(AtlasTile.Key key) {
-    return overlays.getIfPresent(key);
+  static int bytes(byte[][] parts) {
+    int bytes = 64 + parts.length * Long.BYTES;
+    for (byte[] part : parts) {
+      bytes += part.length + 24;
+    }
+    return bytes;
   }
 
   static DataInputStream open(byte[][] parts) throws IOException {
@@ -108,37 +79,16 @@ final class AtlasTileCache {
     return new DataInputStream(new BufferedInputStream(new GZIPInputStream(combined)));
   }
 
-  void remember(AtlasTile.Key key, Prepared mesh, byte[][] parts) {
-    picks.invalidate(key);
-    rememberPayload(key, mesh.version(), parts);
-    rememberMesh(key, mesh);
-  }
-
-  void rememberPayload(AtlasTile.Key key, Version version, byte[][] parts) {
+  void remember(AtlasTile.Key key, Version version, byte[][] parts) {
     payloads.put(key, new Payload(version, parts));
   }
 
-  void rememberMesh(AtlasTile.Key key, Prepared mesh) {
-    meshes.put(key, mesh);
-    AtlasTile tile = mesh.tile();
-    if (tile != null && (!tile.markers.isEmpty() || !tile.roads.isEmpty())) {
-      overlays.put(key, new Overlays(tile.markers, tile.roads));
-    } else {
-      overlays.invalidate(key);
-    }
-  }
-
   void forget(AtlasTile.Key key) {
-    meshes.invalidate(key);
     payloads.invalidate(key);
-    picks.invalidate(key);
-    overlays.invalidate(key);
   }
 
   void clear() {
-    meshes.invalidateAll();
     payloads.invalidateAll();
-    picks.invalidateAll();
-    overlays.invalidateAll();
   }
 }
+

@@ -31,10 +31,9 @@ void main() {
     vec2 forward = run > 0.0001 ? delta / run : vec2(1.0, 0.0);
     vec2 normal = vec2(-forward.y, forward.x);
     float halfWidth = 0.5 * clamp(abs(Stroke.x) * MapScale * 0.36, 1.5, 5.0);
-    float padding = halfWidth + 1.0;
     bool last = gl_VertexIndex >= 2;
-    float along = last ? padding : -padding;
-    float across = gl_VertexIndex % 2 == 0 ? -padding : padding;
+    float along = last ? halfWidth : -halfWidth;
+    float across = gl_VertexIndex % 2 == 0 ? -halfWidth : halfWidth;
     vec2 pixelOffset = forward * along + normal * across;
     vec4 endpoint = last ? end : start;
     float t = run > 0.0001 ? ((last ? run : 0.0) + along) / run : 0.0;
@@ -47,3 +46,4 @@ void main() {
     extent = vec4(run, halfWidth, Stroke.yz * dashScale);
     tint = Color;
 }
+

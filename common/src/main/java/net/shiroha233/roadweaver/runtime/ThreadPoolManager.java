@@ -126,6 +126,14 @@ public final class ThreadPoolManager {
         roleExecutor(role).execute(runnable);
     }
 
+  /** 提交带优先级的任务，并返回移除尚未开始任务的操作。 */
+  public static Runnable executeRemovable(TaskRole role, Runnable runnable) {
+    ThreadPoolExecutor executor = executorFor(role);
+    var task = new PrioritizedRunnable(role, runnable);
+    executor.execute(task);
+    return () -> executor.remove(task);
+  }
+
     public static java.util.concurrent.Future<?> submit(TaskRole role, Runnable runnable) {
         return roleExecutor(role).submit(runnable);
     }
@@ -412,3 +420,4 @@ public final class ThreadPoolManager {
         }
     }
 }
+

@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.UUID;
+import net.minecraft.world.level.ChunkPos;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -91,5 +92,37 @@ class AtlasCoverageTest {
     assertFalse(AtlasCoverage.contains(a.mask, other));
     assertFalse(AtlasCoverage.contains(b.mask, visited));
     assertTrue(AtlasCoverage.contains(b.mask, other));
+    assertTrue(index.regionMask(alex, -1, 0).get(30 + 2 * 32));
+    assertFalse(index.regionMask(steve, -1, 0).get(30 + 2 * 32));
+  }
+
+  @Test
+  void coarseTilesUseWorldAlignedCoverageAcrossNegativeRegionBoundaries() {
+    var coarse = AtlasTile.Key.at(-2000, 5, AtlasLod.SIXTEEN, false);
+    assertEquals(new AtlasCoverage.Key(-1, 0), AtlasCoverage.Key.at(coarse));
+    var region = new AtlasCoverage(AtlasCoverage.Key.at(coarse));
+    region.addArea(-1040, 1000, -1040, 1000);
+    assertTrue(AtlasCoverage.contains(region.mask, coarse));
+    assertFalse(AtlasCoverage.contains(region.mask,
+        AtlasTile.Key.at(-1024, 5, AtlasLod.SIXTEEN, false)));
+    assertEquals(-2048, coarse.minX());
+    assertEquals(20, AtlasLodStore.sampleIndex(-1, -1, AtlasLod.SIXTEEN));
+    assertEquals(19, AtlasLodStore.sampleIndex(-1, -1, AtlasLod.EIGHT));
+    assertEquals(15, AtlasLodStore.sampleIndex(-1, -1, AtlasLod.FOUR));
+  }
+
+  @Test
+  void queuedCoarseCaptureCanBeReplacedWhenTheQueueIsFull(@TempDir Path dir) {
+    var store = new AtlasLodStore(null, dir);
+    var samples = AtlasLodStore.fromSnapshot(new SurfaceSnapshot());
+    for (int x = -1; x < 255; x++) {
+      assertTrue(store.offer(new ChunkPos(x, 0), samples));
+    }
+    assertFalse(store.hasQueueSpace());
+    assertFalse(store.offer(new ChunkPos(255, 0), samples));
+    var existing = new ChunkPos(-1, 0);
+    assertTrue(store.canOffer(existing.pack()));
+    assertTrue(store.offer(existing, samples));
   }
 }
+

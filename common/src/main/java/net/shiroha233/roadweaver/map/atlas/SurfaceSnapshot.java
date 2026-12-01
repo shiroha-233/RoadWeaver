@@ -262,12 +262,18 @@ public final class SurfaceSnapshot {
     }
   }
 
-  static SurfaceSnapshot read(DataInputStream in, boolean detail) throws IOException {
-    return readStored(in, detail, false);
+  static SurfaceSnapshot read(DataInputStream in, AtlasTile.ReadBudget budget) throws IOException {
+    return readStored(in, true, false, budget);
   }
 
   static SurfaceSnapshot readStored(DataInputStream in, boolean detail, boolean boundary)
       throws IOException {
+    return readStored(in, detail, boundary, new AtlasTile.ReadBudget(Long.MAX_VALUE));
+  }
+
+  private static SurfaceSnapshot readStored(DataInputStream in, boolean detail, boolean boundary,
+                                           AtlasTile.ReadBudget budget) throws IOException {
+    budget.take(3072);
     SurfaceSnapshot s = new SurfaceSnapshot();
     s.minY = in.readInt();
     for (int i = 0; i < 256; i++) {
@@ -284,11 +290,11 @@ public final class SurfaceSnapshot {
       }
     }
     if (detail) {
-      int size = AtlasTile.count(in, 65536);
+      int size = budget.count(in, 65536, 16);
       for (int i = 0; i < size; i++) {
-        s.palette.add(in.readUTF());
+        s.palette.add(budget.string(in));
       }
-      int n = AtlasTile.count(in, 1 << 20);
+      int n = budget.count(in, 1 << 20, 8);
       s.voxels = new int[n];
       s.materials = new int[n];
       for (int i = 0; i < n; i++) {
@@ -302,3 +308,4 @@ public final class SurfaceSnapshot {
     return s;
   }
 }
+

@@ -107,6 +107,10 @@ final class ExplorationIndex {
     return mask;
   }
 
+  BitSet regionMask(UUID player, int x, int z) {
+    return merged(new Region(player, x, z));
+  }
+
   private BitSet merged(Region region) {
     BitSet stored;
     try {
@@ -222,3 +226,4 @@ final class ExplorationIndex {
     return root.resolve(region.player.toString()).resolve(region.x + "." + region.z + ".bits");
   }
 }
+

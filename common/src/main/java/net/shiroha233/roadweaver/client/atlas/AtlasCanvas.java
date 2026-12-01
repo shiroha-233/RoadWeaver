@@ -6,10 +6,12 @@ import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalDouble;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.renderer.DynamicGpuData;
 import org.joml.Vector4f;
@@ -17,19 +19,22 @@ import org.joml.Vector4fc;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
-/** 将相机下的世界坐标网格绘制到各自的颜色和深度图层。 */
+/** 绘制地表、道路和跨档位接缝，再以原尺寸送入界面。 */
 final class AtlasCanvas implements AutoCloseable {
   private static final Optional<Vector4fc> BACKGROUND =
       Optional.of(new Vector4f(.108f, .155f, .169f, 1));
   private static final Optional<Vector4fc> TRANSPARENT = Optional.of(new Vector4f());
+  private final AtlasPlayer player = new AtlasPlayer();
   private TextureTarget terrain;
   private TextureTarget overlays;
-  private TextureTarget composite;
   private GpuBuffer roadViewport;
+  private CompiledRenderPipeline terrainPipeline;
+  private CompiledRenderPipeline roadsPipeline;
+  private CompiledRenderPipeline compositePipeline;
   private DynamicGpuData.Transform[] uniforms = new DynamicGpuData.Transform[0];
 
-  record Draw(GpuBuffer terrain, int faces, int opaque,
-              GpuBuffer roads, int instances) implements AutoCloseable {
+  record Draw(GpuBuffer terrain, GpuBuffer roads,
+              int faces, int opaque, int instances) implements AutoCloseable {
     @Override
     public void close() {
       if (terrain != null) {
@@ -42,7 +47,7 @@ final class AtlasCanvas implements AutoCloseable {
   }
 
   boolean resize(int width, int height) {
-    if (composite != null && composite.width == width && composite.height == height) {
+    if (overlays != null && terrain.width == width && terrain.height == height) {
       return false;
     }
     freeTargets();
@@ -50,62 +55,93 @@ final class AtlasCanvas implements AutoCloseable {
         GpuFormat.D32_FLOAT);
     overlays = new TextureTarget("RoadWeaver overlays", width, height, GpuFormat.RGBA8_UNORM,
         GpuFormat.D32_FLOAT);
-    composite = new TextureTarget("RoadWeaver atlas", width, height, GpuFormat.RGBA8_UNORM, null);
     return true;
   }
 
+  boolean updatePipelines() {
+    var nextTerrain = RenderSystem.getCompiledPipeline(AtlasPipeline.TERRAIN);
+    var nextRoads = RenderSystem.getCompiledPipeline(AtlasPipeline.ROADS);
+    var nextComposite = RenderSystem.getCompiledPipeline(AtlasPipeline.COMPOSITE);
+    boolean changed = terrainPipeline != nextTerrain
+        || roadsPipeline != nextRoads || compositePipeline != nextComposite;
+    terrainPipeline = nextTerrain;
+    roadsPipeline = nextRoads;
+    compositePipeline = nextComposite;
+    return changed;
+  }
+
   void draw(List<AtlasScene.Slot> batch, AtlasCamera camera, int width, int height,
-            boolean roads, boolean clear) {
-    if (!clear && batch.isEmpty()) {
-      return;
-    }
-    if (uniforms.length != batch.size()) {
-      uniforms = new DynamicGpuData.Transform[batch.size()];
+      boolean roads, Draw seams, DynamicGpuData.Transform seamTransform) {
+    int count = batch.size() + (seams == null ? 0 : 1);
+    if (uniforms.length != count) {
+      uniforms = new DynamicGpuData.Transform[count];
     }
     for (int i = 0; i < batch.size(); i++) {
       uniforms[i] = batch.get(i).transform(camera, width, height);
     }
-    var transforms = batch.isEmpty() ? null : RenderSystem.getDynamicUniforms()
-        .writeTransforms(uniforms);
+    if (seams != null) {
+      uniforms[count - 1] = seamTransform;
+    }
+    var transforms = count == 0 ? null
+        : RenderSystem.getDynamicUniforms().writeTransforms(uniforms);
     var encoder = RenderSystem.getDevice().createCommandEncoder();
     if (roads && !batch.isEmpty()) {
       writeViewport(encoder, camera, width, height);
     }
-    var depth = clear ? OptionalDouble.of(1) : OptionalDouble.empty();
     for (int phase = 0; phase < 2; phase++) {
       boolean solid = phase == 0;
       var target = solid ? terrain : overlays;
       var color = solid ? BACKGROUND : TRANSPARENT;
       try (var pass = encoder.createRenderPass(() -> "RoadWeaver atlas layers",
-          target.getColorTextureView(), clear ? color : Optional.empty(),
-          target.getDepthTextureView(), depth)) {
-        pass.setPipeline(RenderSystem.getCompiledPipeline(AtlasPipeline.TERRAIN));
+          target.getColorTextureView(), color, target.getDepthTextureView(),
+          OptionalDouble.of(1))) {
+        pass.setPipeline(terrainPipeline);
         for (int i = 0; i < batch.size(); i++) {
-          pass.setUniform("DynamicTransforms", transforms[i]);
-          for (var draw : batch.get(i).geometry) {
-            int start = solid ? 0 : draw.opaque();
-            int faces = solid ? draw.opaque() : draw.faces() - start;
-            if (faces > 0) {
-              long offset = (long) start * AtlasMesh.WORDS_PER_FACE * Integer.BYTES;
-              pass.setVertexBuffer(0, draw.terrain().slice(offset, draw.terrain().size() - offset));
-              pass.draw(4, faces, 0, 0);
-            }
+          var slot = batch.get(i);
+          if (!slot.key.overlay() && slot.draw != null) {
+            pass.setUniform("DynamicTransforms", transforms[i]);
+            drawSections(pass, slot, solid);
           }
         }
+        if (solid && seams != null) {
+          pass.setUniform("DynamicTransforms", transforms[count - 1]);
+          drawFaces(pass, seams.terrain(), 0, seams.faces());
+        }
         if (!solid && roads && !batch.isEmpty()) {
-          pass.setPipeline(RenderSystem.getCompiledPipeline(AtlasPipeline.ROADS));
+          pass.setPipeline(roadsPipeline);
           pass.setUniform("AtlasViewport", roadViewport);
           for (int i = 0; i < batch.size(); i++) {
-            pass.setUniform("DynamicTransforms", transforms[i]);
-            for (var draw : batch.get(i).geometry) {
-              if (draw.roads() != null) {
-                pass.setVertexBuffer(0, draw.roads().slice());
-                pass.draw(4, draw.instances(), 0, 0);
-              }
+            var draw = batch.get(i).draw;
+            if (draw != null && draw.roads() != null) {
+              pass.setUniform("DynamicTransforms", transforms[i]);
+              pass.setVertexBuffer(0, draw.roads().slice());
+              pass.draw(4, draw.instances(), 0, 0);
             }
           }
         }
       }
+    }
+    blendOverlays(encoder);
+  }
+
+  private static void drawSections(RenderPass pass, AtlasScene.Slot slot, boolean solid) {
+    Draw draw = slot.draw;
+    int parts = slot.sections.length / 2;
+    int offset = solid ? 0 : parts;
+    for (int start = slot.drawn.nextSetBit(0); start >= 0; ) {
+      int end = slot.drawn.nextClearBit(start);
+      int from = start == 0 && solid ? 0 : slot.sections[offset + start - 1];
+      int to = slot.sections[offset + end - 1];
+      drawFaces(pass, draw.terrain(), from, to);
+      start = slot.drawn.nextSetBit(end);
+    }
+  }
+
+  private static void drawFaces(RenderPass pass, GpuBuffer buffer, int from, int to) {
+    if (to > from) {
+      int stride = AtlasMesh.WORDS_PER_FACE * Integer.BYTES;
+      pass.setVertexBuffer(0, buffer.slice((long) from * stride, (long) (to - from) * stride));
+      pass.draw(4, to - from, 0, 0);
     }
   }
 
@@ -123,13 +159,11 @@ final class AtlasCanvas implements AutoCloseable {
     }
   }
 
-  void composite() {
-    var encoder = RenderSystem.getDevice().createCommandEncoder();
-    var sampler = RenderSystem.getSamplerCache().getRepeat(FilterMode.NEAREST);
+  private void blendOverlays(CommandEncoder encoder) {
+    var sampler = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
     try (RenderPass pass = encoder.createRenderPass(() -> "RoadWeaver atlas composite",
-        composite.getColorTextureView(), Optional.empty())) {
-      pass.setPipeline(RenderSystem.getCompiledPipeline(AtlasPipeline.COMPOSITE));
-      pass.setUniform("TerrainColor", terrain.getColorTextureView(), sampler);
+        terrain.getColorTextureView(), Optional.empty())) {
+      pass.setPipeline(compositePipeline);
       pass.setUniform("TerrainDepth", terrain.getDepthTextureView(), sampler);
       pass.setUniform("OverlayColor", overlays.getColorTextureView(), sampler);
       pass.setUniform("OverlayDepth", overlays.getDepthTextureView(), sampler);
@@ -137,36 +171,61 @@ final class AtlasCanvas implements AutoCloseable {
     }
   }
 
-  void blit(GuiGraphicsExtractor graphics, int width, int height) {
-    graphics.blit(composite.getColorTextureView(), RenderSystem.getSamplerCache().getRepeat(
+  void blit(GuiGraphicsExtractor graphics, Minecraft minecraft, AtlasCamera camera,
+      int width, int height, int bottom, float partial) {
+    graphics.blit(terrain.getColorTextureView(), RenderSystem.getSamplerCache().getClampToEdge(
         FilterMode.NEAREST), 0, 0, width, height, 0, 1, 1, 0);
+    player.blit(graphics, minecraft, camera, terrain, width, height, bottom, partial);
   }
 
-  static GpuBuffer upload(String label, int[] words, int start, int length) {
-    if (length == 0) {
-      return null;
+  static Draw allocate(int terrainWords, int opaque, int roadWords) {
+    GpuBuffer terrain = buffer("RoadWeaver terrain", terrainWords);
+    try {
+      return new Draw(terrain, buffer("RoadWeaver roads", roadWords),
+          terrainWords / AtlasMesh.WORDS_PER_FACE, opaque,
+          roadWords / AtlasRoadMesh.WORDS_PER_LINE);
+    } catch (RuntimeException failed) {
+      if (terrain != null) {
+        terrain.close();
+      }
+      throw failed;
     }
-    var bytes = MemoryUtil.memAlloc(length * Integer.BYTES);
+  }
+
+  private static GpuBuffer buffer(String label, int words) {
+    return words == 0 ? null : RenderSystem.getDevice().createBuffer(() -> label,
+        GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_COPY_DST, (long) words * Integer.BYTES);
+  }
+
+  static void upload(GpuBuffer buffer, int[] words, int start, int length) {
+    if (length == 0) {
+      return;
+    }
+    int size = length * Integer.BYTES;
+    var bytes = MemoryUtil.memAlloc(size);
     try {
       bytes.asIntBuffer().put(words, start, length);
-      return RenderSystem.getDevice().createBuffer(() -> label, GpuBuffer.USAGE_VERTEX, bytes);
+      RenderSystem.getDevice().createCommandEncoder()
+          .writeToBuffer(buffer.slice((long) start * Integer.BYTES, size), bytes);
     } finally {
       MemoryUtil.memFree(bytes);
     }
   }
 
   private void freeTargets() {
-    if (composite != null) {
+    if (terrain != null) {
       terrain.destroyBuffers();
-      overlays.destroyBuffers();
-      composite.destroyBuffers();
-      composite = null;
+      terrain = null;
     }
-
+    if (overlays != null) {
+      overlays.destroyBuffers();
+      overlays = null;
+    }
   }
 
   @Override
   public void close() {
+    player.close();
     freeTargets();
     if (roadViewport != null) {
       roadViewport.close();

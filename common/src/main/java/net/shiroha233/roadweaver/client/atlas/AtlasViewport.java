@@ -3,17 +3,19 @@ package net.shiroha233.roadweaver.client.atlas;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import net.shiroha233.roadweaver.map.atlas.AtlasLod;
 import net.shiroha233.roadweaver.map.atlas.AtlasTile;
 import net.shiroha233.roadweaver.map.atlas.AtlasTile.Key;
 
-/** Orthographic screen footprint on the fixed world-aligned tile grid. */
+/** 正交相机在各档世界坐标网格上的可见范围。 */
 record AtlasViewport(double x, double z, double sinYaw, double cosYaw,
                      double halfRight, double halfForward, double front, double back) {
   private static final int WORLD_LIMIT = 30_000_000;
-  private static final int SIZE = AtlasTile.SIZE;
+
+  record Bounds(int left, int right, int top, int bottom) {}
 
   static AtlasViewport of(AtlasCamera camera, double width, double height, int minY, int maxY) {
-    double padding = SIZE / 4.0;
+    double padding = AtlasTile.SIZE / 4.0;
     double halfRight = width / (2 * camera.scale) + padding;
     double halfForward = height / (2 * camera.scale * Math.sin(camera.tilt())) + padding;
     double heightOffset = camera.overhead ? 0 : 1 / Math.tan(camera.tilt());
@@ -22,41 +24,43 @@ record AtlasViewport(double x, double z, double sinYaw, double cosYaw,
         -halfForward + (minY - camera.y) * heightOffset);
   }
 
-  private double halfTile() {
-    return SIZE * .5 * (Math.abs(sinYaw) + Math.abs(cosYaw));
-  }
-
-  private boolean includes(double right, double forward) {
-    double tile = halfTile();
-    return Math.abs(right) <= halfRight + tile && forward >= back - tile && forward <= front + tile;
-  }
-
-  boolean includes(Key key) {
-    double dx = key.minX() + SIZE * .5 - x;
-    double dz = key.minZ() + SIZE * .5 - z;
-    return includes(dx * cosYaw - dz * sinYaw, dx * sinYaw + dz * cosYaw);
-  }
-
-  List<Key> requests() {
+  Bounds bounds(int span) {
     double centerX = x + (front + back) * .5 * sinYaw;
     double centerZ = z + (front + back) * .5 * cosYaw;
     double extentX = halfRight * Math.abs(cosYaw) + (front - back) * .5 * Math.abs(sinYaw);
     double extentZ = halfRight * Math.abs(sinYaw) + (front - back) * .5 * Math.abs(cosYaw);
-    int left = bound(centerX - extentX);
-    int right = bound(centerX + extentX);
-    int top = bound(centerZ - extentZ);
-    int bottom = bound(centerZ + extentZ);
+    return new Bounds(bound(centerX - extentX, span), bound(centerX + extentX, span),
+        bound(centerZ - extentZ, span), bound(centerZ + extentZ, span));
+  }
+
+  boolean includes(Key key) {
+    double dx = key.minX() + key.span() * .5 - x;
+    double dz = key.minZ() + key.span() * .5 - z;
+    return includes(dx * cosYaw - dz * sinYaw, dx * sinYaw + dz * cosYaw, key.span());
+  }
+
+  private boolean includes(double right, double forward, int span) {
+    double tile = span * .5 * (Math.abs(sinYaw) + Math.abs(cosYaw));
+    return Math.abs(right) <= halfRight + tile && forward >= back - tile && forward <= front + tile;
+  }
+
+  List<Key> requests() {
+    return requests(AtlasLod.FULL, false);
+  }
+
+  List<Key> requests(AtlasLod lod, boolean overlay) {
+    int span = lod.span();
+    var limits = bounds(span);
     List<Candidate> candidates = new ArrayList<>();
-    for (int tz = top; tz <= bottom; tz++) {
-      double dz = (tz + .5) * SIZE - z;
-      for (int tx = left; tx <= right; tx++) {
-        double dx = (tx + .5) * SIZE - x;
-        double r = dx * cosYaw - dz * sinYaw;
-        double f = dx * sinYaw + dz * cosYaw;
-        if (includes(r, f)) {
-          // First fill the center and the footprint near the camera height, then the outer relief.
-          double priority = Math.max(Math.abs(r / halfRight), Math.abs(f / halfForward));
-          candidates.add(new Candidate(new Key(tx, tz), priority));
+    for (int tz = limits.top(); tz <= limits.bottom(); tz++) {
+      double dz = (tz + .5) * span - z;
+      for (int tx = limits.left(); tx <= limits.right(); tx++) {
+        double dx = (tx + .5) * span - x;
+        double right = dx * cosYaw - dz * sinYaw;
+        double forward = dx * sinYaw + dz * cosYaw;
+        if (includes(right, forward, span)) {
+          double priority = Math.max(Math.abs(right / halfRight), Math.abs(forward / halfForward));
+          candidates.add(new Candidate(new Key(tx, tz, lod, overlay), priority));
         }
       }
     }
@@ -64,9 +68,10 @@ record AtlasViewport(double x, double z, double sinYaw, double cosYaw,
     return candidates.stream().map(Candidate::key).toList();
   }
 
-  private static int bound(double block) {
-    return Math.floorDiv((int) Math.floor(Math.clamp(block, -WORLD_LIMIT, WORLD_LIMIT)), SIZE);
+  private static int bound(double block, int span) {
+    return Math.floorDiv((int) Math.floor(Math.clamp(block, -WORLD_LIMIT, WORLD_LIMIT)), span);
   }
 
   private record Candidate(Key key, double priority) {}
 }
+

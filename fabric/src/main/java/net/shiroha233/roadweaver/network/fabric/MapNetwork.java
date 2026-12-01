@@ -27,6 +27,8 @@ public final class MapNetwork {
   private static synchronized void registerTypes() {
     if (registered) { return; }
     PayloadTypeRegistry.serverboundPlay().register(AtlasPackets.Request.TYPE, AtlasPackets.Request.CODEC);
+    PayloadTypeRegistry.serverboundPlay()
+        .register(AtlasPackets.Cancel.TYPE, AtlasPackets.Cancel.CODEC);
     PayloadTypeRegistry.clientboundPlay().register(AtlasPackets.Part.TYPE, AtlasPackets.Part.CODEC);
     PayloadTypeRegistry.serverboundPlay().register(AtlasPackets.CoverageRequest.TYPE, AtlasPackets.CoverageRequest.CODEC);
     PayloadTypeRegistry.clientboundPlay().register(AtlasPackets.Coverage.TYPE, AtlasPackets.Coverage.CODEC);
@@ -42,6 +44,8 @@ public final class MapNetwork {
     ServerPlayNetworking.registerGlobalReceiver(AtlasPackets.Request.TYPE, (p, ctx) ->
         ctx.server().execute(() -> AtlasRequests.accept(ctx.player(), p,
             reply -> ServerPlayNetworking.send(ctx.player(), reply))));
+    ServerPlayNetworking.registerGlobalReceiver(AtlasPackets.Cancel.TYPE, (p, ctx) ->
+        ctx.server().execute(() -> AtlasRequests.cancel(ctx.player(), p)));
     ServerPlayNetworking.registerGlobalReceiver(AtlasPackets.CoverageRequest.TYPE, (p, ctx) ->
         ctx.server().execute(() -> AtlasRequests.acceptCoverage(ctx.player(), p,
             reply -> ServerPlayNetworking.send(ctx.player(), reply))));
@@ -60,6 +64,13 @@ public final class MapNetwork {
   }
 
   public static void requestAtlas(AtlasPackets.Request request) { ClientPlayNetworking.send(request); }
+
+  /** 将取消通知发给当前服务端。 */
+  public static void cancelAtlas(AtlasPackets.Cancel request) {
+    if (ClientPlayNetworking.canSend(AtlasPackets.Cancel.TYPE)) {
+      ClientPlayNetworking.send(request);
+    }
+  }
 
   public static void requestAtlasCoverage(AtlasPackets.CoverageRequest request) { ClientPlayNetworking.send(request); }
 
@@ -93,3 +104,4 @@ public final class MapNetwork {
         }
     }
 }
+

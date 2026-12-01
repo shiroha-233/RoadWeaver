@@ -4,14 +4,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
+import net.shiroha233.roadweaver.map.atlas.AtlasLod;
 import net.shiroha233.roadweaver.map.atlas.AtlasTile;
 import net.shiroha233.roadweaver.map.atlas.AtlasTile.Key;
 import org.joml.Matrix4f;
@@ -89,16 +91,27 @@ class AtlasSceneTest {
     assertEquals(near, Set.copyOf(AtlasViewport.of(camera, W, H, -64, 320).requests()));
   }
 
-  @Test void widestViewAnchorsThePointerAndSpansMoreThanSixThousandBlocks() {
-    var camera = new AtlasCamera();
-    camera.x = -2048.5; camera.y = 65; camera.z = -192.25;
-    double sx = W * .4, sy = H * .61;
-    double pinnedX = camera.worldX(sx, sy, 67, W, H);
-    double pinnedZ = camera.worldZ(sx, sy, 67, W, H);
-    camera.zoom(-100, sx, sy, 67, W, H);
-    assertEquals(6144, W / camera.scale, 1e-8);
-    assertEquals(sx, camera.screenX(pinnedX, pinnedZ, W), 1e-8);
-    assertEquals(sy, camera.screenY(pinnedX, 67, pinnedZ, H), 1e-8);
+  @Test
+  void widestViewAnchorsThePointerInBothViews() {
+    for (boolean overhead : new boolean[] {false, true}) {
+      var camera = new AtlasCamera();
+      camera.resize(W, H);
+      camera.overhead = overhead;
+      camera.x = -2048.5;
+      camera.y = 65;
+      camera.z = -192.25;
+      double sx = W * .4;
+      double sy = H * .61;
+      double pinnedX = camera.worldX(sx, sy, 67, W, H);
+      double pinnedZ = camera.worldZ(sx, sy, 67, W, H);
+      long now = 1_000_000_000L;
+      camera.zoomSmooth(-100, sx, sy, 67, W, H, now);
+      camera.advanceZoom(now + 2_000_000_000L);
+      camera.advanceZoom(now + 2_016_000_000L);
+      assertEquals(12_288, camera.viewSpan(W, H), 1e-8);
+      assertEquals(sx, camera.screenX(pinnedX, pinnedZ, W), 1e-8);
+      assertEquals(sy, camera.screenY(pinnedX, 67, pinnedZ, H), 1e-8);
+    }
   }
 
   @Test void roadInstancesKeepTheirHeightsAndPhaseAtNegativeTileSeams() {
@@ -164,33 +177,200 @@ class AtlasSceneTest {
   }
 
   @Test
-  void panAndOrbitKeepOverlappingMeshesEvenWhenTheyExceedTheHistoryBudget() {
-    var camera = new AtlasCamera();
-    camera.x = -104.75;
-    camera.z = -77.25;
-    camera.scale = W / 6144.0;
-    var before = AtlasViewport.of(camera, W, H, -64, 320);
-    camera.pan(155, -93);
-    camera.yaw += .8;
-    var after = AtlasViewport.of(camera, W, H, -64, 320);
-    var overlap = before.requests().stream().filter(after::includes).limit(10).toList();
-    assertEquals(10, overlap.size());
-    var departed = before.requests().stream().filter(key -> !after.includes(key)).limit(4)
-        .toList();
-    assertEquals(4, departed.size());
+  void residentAndPendingUploadsShareTheSameBudget() {
+    var budget = new AtlasResidency(96);
+    assertTrue(budget.reserve(70));
+    assertTrue(budget.reserve(20));
+    assertFalse(budget.reserve(7));
+    budget.release(20);
+    assertTrue(budget.reserve(26));
+    assertFalse(budget.reserve(1));
+  }
 
-    var released = new ArrayList<Key>();
-    var cache = new AtlasResidency<Key>(12, 3, released::add);
-    overlap.forEach(key -> cache.add(key, key, 8));
-    departed.forEach(key -> cache.add(key, key, 6));
-    cache.trim(before::includes);
-    assertTrue(released.isEmpty());
-    cache.trim(after::includes);
-    assertTrue(overlap.stream().allMatch(cache::contains));
-    assertEquals(departed.subList(0, 2), released);
-    cache.trim(before::includes);
-    assertTrue(overlap.stream().allMatch(cache::contains));
-    assertTrue(departed.subList(2, 4).stream().allMatch(cache::contains));
+  @Test
+  void fullDetailAppearsAtUsefulSpansInWideAndTallViewports() {
+    AtlasLod[] levels = AtlasLod.values();
+    int[] spans = {768, 3_072, 6_144};
+    for (int i = 0; i < spans.length; i++) {
+      AtlasLod finer = levels[i];
+      AtlasLod coarser = levels[i + 1];
+      assertEquals(finer, AtlasLod.select(spans[i], finer));
+      assertEquals(coarser, AtlasLod.select(spans[i], coarser));
+      assertEquals(coarser, AtlasLod.select(spans[i] * 1.11, finer));
+      assertEquals(finer, AtlasLod.select(spans[i] * .89, coarser));
+    }
+    for (int[] dimensions : new int[][] {{W, H}, {H, W}}) {
+      int width = dimensions[0];
+      int height = dimensions[1];
+      var camera = new AtlasCamera();
+      camera.resize(width, height);
+      assertEquals(1536, camera.viewSpan(width, height), 1e-7);
+      double sx = width * .5;
+      double sy = height * .5;
+      assertEquals(AtlasLod.FOUR, camera.currentLod(AtlasLod.FOUR, width, height));
+      camera.zoom(4, sx, sy, 0, width, height);
+      assertTrue(camera.viewSpan(width, height) > 640);
+      assertEquals(AtlasLod.FULL, camera.currentLod(AtlasLod.FOUR, width, height));
+      camera.zoom(-100, sx, sy, 0, width, height);
+      assertEquals(12_288, camera.viewSpan(width, height), 1e-7);
+      assertEquals(AtlasLod.SIXTEEN, camera.currentLod(AtlasLod.FULL, width, height));
+    }
+  }
+
+  @Test
+  void zoomDelaysFullDetailAfterInputAndRequestsCoarserDetailBeforeTheAnimation() {
+    var camera = new AtlasCamera();
+    camera.resize(W, H);
+    camera.zoom(100, W * .5, H * .5, 0, W, H);
+    long now = 1_000_000_000L;
+    camera.zoomSmooth(1, W * .5, H * .5, 0, W, H, now);
+    assertEquals(AtlasLod.FOUR, camera.requestLod(AtlasLod.FULL, W, H, now + 119_000_000));
+    assertEquals(AtlasLod.FULL, camera.requestLod(AtlasLod.FULL, W, H, now + 120_000_000));
+    camera.zoomSmooth(-100, W * .5, H * .5, 0, W, H, now + 150_000_000);
+    assertEquals(AtlasLod.FULL, camera.currentLod(AtlasLod.FULL, W, H));
+    assertEquals(AtlasLod.SIXTEEN, camera.requestLod(AtlasLod.FULL, W, H, now + 150_000_000));
+
+    camera.zoom(-100, W * .5, H * .5, 0, W, H);
+    now += 2_000_000_000L;
+    camera.zoomSmooth(100, W * .5, H * .5, 0, W, H, now);
+    assertEquals(AtlasLod.SIXTEEN, camera.currentLod(AtlasLod.SIXTEEN, W, H));
+    assertEquals(AtlasLod.SIXTEEN, camera.requestLod(AtlasLod.SIXTEEN, W, H, now));
+    camera.advanceZoom(now + 300_000_000);
+    assertEquals(AtlasLod.FULL, camera.currentLod(AtlasLod.SIXTEEN, W, H));
+    assertEquals(AtlasLod.FULL, camera.requestLod(AtlasLod.FULL, W, H, now + 300_000_000));
+  }
+
+  @Test
+  void readyChildReplacesOnlyItsOwnPatchAndZoomOutRestoresParent() {
+    var camera = new AtlasCamera();
+    camera.x = -65;
+    camera.z = -10;
+    camera.y = 80;
+    var viewport = AtlasViewport.of(camera, W, H, -64, 320);
+    var coarse = filled(Key.at(-1, -1, AtlasLod.SIXTEEN, false), 70, false);
+    var child = filled(Key.at(-1, -1), 93, false);
+    var sparse = filled(Key.at(-1, -1), 90, true);
+    var selection = new AtlasTerrainSelection();
+    selection.update(viewport, AtlasLod.FULL, List.of(coarse, sparse));
+    assertSame(coarse.tile, selection.at(-1, -1));
+    assertTrue(sparse.drawn.isEmpty());
+    selection.update(viewport, AtlasLod.FULL, List.of(coarse, child));
+    assertSame(child.tile, selection.at(-1, -1));
+    assertSame(coarse.tile, selection.at(-65, -1));
+    assertFalse(coarse.drawn.get(255));
+    assertTrue(child.drawn.get(0));
+    assertTrue(selection.seams().faceCount() > 0);
+    selection.update(viewport, AtlasLod.SIXTEEN, List.of(coarse, child));
+    assertSame(coarse.tile, selection.at(-1, -1));
+    assertTrue(child.drawn.isEmpty());
+    assertEquals(0, selection.seams().faceCount());
+  }
+
+  @Test
+  void coarseMeshAndPickingStayAlignedAtNegativeCoordinates() {
+    var key = Key.at(-1, -1, AtlasLod.SIXTEEN, false);
+    var coarse = filled(key, 67, false);
+    var mesh = AtlasMesh.build(coarse.tile, new AtlasMesh.Materials());
+    int last = mesh.opaqueFaces() * AtlasMesh.WORDS_PER_FACE - AtlasMesh.WORDS_PER_FACE;
+    assertEquals(key.span(), Float.intBitsToFloat(mesh.words()[last + 3]));
+    var camera = new AtlasCamera();
+    camera.overhead = true;
+    camera.x = -9.8;
+    camera.z = -2.6;
+    var hit = camera.ground(W * .5, H * .5, W, H, -64, 320, (x, z) -> coarse.tile);
+    assertNotNull(hit);
+    assertEquals(-10, hit.x());
+    assertEquals(-3, hit.z());
+    assertEquals(67, hit.height());
+    assertEquals(coarse.tile.columnAt(-1, -1), hit.column());
+  }
+
+  @Test
+  void slopingTilesShareTheSameEdgeHeightsAndKeepPickingAligned() {
+    for (AtlasLod lod : new AtlasLod[] {AtlasLod.EIGHT, AtlasLod.SIXTEEN}) {
+      var west = ramp(new Key(-1, 0, lod, false));
+      var east = ramp(new Key(0, 0, lod, false));
+      var materials = new AtlasMesh.Materials();
+      var left = AtlasMesh.build(west, materials);
+      var right = AtlasMesh.build(east, materials);
+      int cells = AtlasTile.SIZE / lod.step();
+      int lastWest = (left.sections()[lod.step() - 2] + cells - 1) * AtlasMesh.WORDS_PER_FACE;
+      assertEquals(AtlasTile.SIZE * AtlasTile.SIZE, left.opaqueFaces());
+      assertEquals(left.words()[lastWest + 3], right.words()[1]);
+      assertEquals(left.words()[lastWest + 5], right.words()[4]);
+      assertEquals(62, Float.intBitsToFloat(right.words()[1]));
+      assertEquals(64, Float.intBitsToFloat(right.words()[4]));
+      assertEquals(lod.step(), right.words()[7] >>> 24);
+
+      var camera = new AtlasCamera();
+      camera.x = 6;
+      camera.y = 64;
+      camera.z = 6;
+      double wx = 2.25;
+      double wz = 3.25;
+      double wy = 62 + (wx + wz) * 2 / lod.step();
+      for (boolean overhead : new boolean[] {false, true}) {
+        camera.overhead = overhead;
+        var hit = camera.ground(camera.screenX(wx, wz, W), camera.screenY(wx, wy, wz, H),
+            W, H, -64, 320, (x, z) -> Key.at(x, z, lod, false).equals(east.key) ? east : null);
+        assertNotNull(hit);
+        assertEquals(wy, hit.height(), 1e-7);
+        assertEquals(2, hit.x());
+        assertEquals(3, hit.z());
+      }
+    }
+  }
+
+  @Test
+  void coarseSlopeLeavesMissingCellsEmptyAndPreservesTheWaterPlane() {
+    var tile = new AtlasTile(new Key(0, 0, AtlasLod.SIXTEEN, false));
+    int wet = AtlasTile.index(0, 0);
+    tile.set(wet, 50, 63, 0xff327b9c, AtlasTile.EXPLORED, 16);
+    tile.set(wet + 1, 90, 90, 0xff7d9d59, AtlasTile.EXPLORED, 16);
+    var mesh = AtlasMesh.build(tile, new AtlasMesh.Materials());
+    assertEquals(50, AtlasHeightfield.corner(tile, wet));
+    assertEquals(62, AtlasHeightfield.corner(tile, wet + 1));
+    assertEquals(2, mesh.opaqueFaces());
+    assertEquals(3 * AtlasMesh.WORDS_PER_FACE, mesh.words().length);
+    int water = mesh.opaqueFaces() * AtlasMesh.WORDS_PER_FACE;
+    assertEquals(63, Float.intBitsToFloat(mesh.words()[water + 1]));
+    assertEquals(63, Float.intBitsToFloat(mesh.words()[water + 4]));
+  }
+
+  @Test
+  void seamSplitsWhereSlopingEdgesCross() {
+    var mesh = new AtlasMesh.Builder();
+    mesh.connect(16, 32, 8, true, 12, 16, 15, 13, 0xff7d9d59);
+    assertEquals(2, mesh.faceCount());
+    assertEquals(1, mesh.data.getInt(7) >>> 29);
+    assertEquals(2, mesh.data.getInt(AtlasMesh.WORDS_PER_FACE + 7) >>> 29);
+  }
+
+  private static AtlasTile ramp(Key key) {
+    var tile = new AtlasTile(key);
+    for (int z = -1; z <= AtlasTile.SIZE; z++) {
+      for (int x = -1; x <= AtlasTile.SIZE; x++) {
+        int y = 64 + (key.x() * AtlasTile.SIZE + x + z) * 2;
+        tile.set(AtlasTile.index(x, z), y, y, 0xff7d9d59, AtlasTile.SEED, key.lod().step());
+      }
+    }
+    return tile;
+  }
+
+  private static AtlasScene.Slot filled(Key key, int elevation, boolean sparse) {
+    var tile = new AtlasTile(key);
+    for (int z = -1; z <= AtlasTile.SIZE; z++) {
+      for (int x = -1; x <= AtlasTile.SIZE; x++) {
+        if (!sparse || x == 0 && z == 0) {
+          tile.set(AtlasTile.index(x, z), elevation, elevation, 0xff7d9d59, AtlasTile.EXPLORED,
+              key.lod().step());
+        }
+      }
+    }
+    var slot = new AtlasScene.Slot(key);
+    slot.tile = tile;
+    slot.coverage = AtlasMesh.build(tile, new AtlasMesh.Materials()).coverage();
+    return slot;
   }
 
   @Test void roadAndBridgeUseTheSameDepthScaleAsTerrain() {

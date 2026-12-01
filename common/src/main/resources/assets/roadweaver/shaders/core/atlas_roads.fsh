@@ -8,8 +8,11 @@ layout(location = 0) out vec4 fragColor;
 
 void main() {
     float along = clamp(linePosition.x, 0.0, extent.x);
-    float edge = length(vec2(linePosition.x - along, linePosition.y)) - extent.y;
-    float alpha = 1.0 - smoothstep(-0.25, 0.65, edge);
+    vec2 offset = vec2(linePosition.x - along, linePosition.y);
+    if (dot(offset, offset) > extent.y * extent.y) {
+        discard;
+    }
+    float alpha = 1.0;
     if (extent.w > extent.z) {
         float phase = mix(extent.z, extent.w, along / max(extent.x, 0.0001));
         float dashEdge = abs(mod(phase + 4.0, 8.0) - 4.0) - 2.55;
@@ -20,3 +23,4 @@ void main() {
     }
     fragColor = vec4(tint.rgb, tint.a * alpha);
 }
+

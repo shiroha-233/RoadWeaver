@@ -37,6 +37,12 @@ public final class MapNetwork {
             AtlasRequests.accept(player, p, reply -> PacketDistributor.sendToPlayer(player, reply));
           }
         }));
+    registrar.playToServer(AtlasPackets.Cancel.TYPE, AtlasPackets.Cancel.CODEC, (p, ctx) ->
+        ctx.enqueueWork(() -> {
+          if (ctx.player() instanceof ServerPlayer player) {
+            AtlasRequests.cancel(player, p);
+          }
+        }));
     registrar.playToClient(AtlasPackets.Part.TYPE, AtlasPackets.Part.CODEC, (p, ctx) ->
         ctx.enqueueWork(() -> AtlasScreen.receive(p)));
     registrar.playToServer(AtlasPackets.CoverageRequest.TYPE, AtlasPackets.CoverageRequest.CODEC, (p, ctx) ->
@@ -54,6 +60,11 @@ public final class MapNetwork {
   }
 
   public static void requestAtlas(AtlasPackets.Request request) { ClientPacketDistributor.sendToServer(request); }
+
+  /** 将取消通知发给当前服务端。 */
+  public static void cancelAtlas(AtlasPackets.Cancel request) {
+    ClientPacketDistributor.sendToServer(request);
+  }
 
   public static void requestAtlasCoverage(AtlasPackets.CoverageRequest request) { ClientPacketDistributor.sendToServer(request); }
 
@@ -91,3 +102,4 @@ public final class MapNetwork {
         }
     }
 }
+

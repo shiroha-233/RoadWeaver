@@ -16,33 +16,80 @@ public final class AtlasTile {
   public static final int SEED = 2;
   public static final int EXPLORED = 3;
   public final Key key;
-  public final short[] ground = new short[EDGE * EDGE];
-  public final short[] surface = new short[EDGE * EDGE];
-  public final int[] color = new int[EDGE * EDGE];
-  public final byte[] source = new byte[EDGE * EDGE];
-  public final short[] precision = new short[EDGE * EDGE];
-  public final SurfaceSnapshot[] details = new SurfaceSnapshot[CHUNKS * CHUNKS];
+  public final short[] ground;
+  public final short[] surface;
+  public final int[] color;
+  public final byte[] source;
+  public final short[] precision;
+  private static final SurfaceSnapshot[] NO_DETAILS = new SurfaceSnapshot[0];
+  public final SurfaceSnapshot[] details;
   public final List<Marker> markers = new ArrayList<>();
   public final List<Line> roads = new ArrayList<>();
   public boolean awaitingSurface;
 
+  /** 创建指定档位的空瓦片。 */
   public AtlasTile(Key key) {
-    this.key = key;
+    this(key, true);
   }
 
-  public record Key(int x, int z) {
+  private AtlasTile(Key key, boolean columns) {
+    this.key = key;
+    int size = columns ? EDGE * EDGE : 0;
+    ground = new short[size];
+    surface = new short[size];
+    color = new int[size];
+    source = new byte[size];
+    precision = new short[size];
+    details = key.lod() == AtlasLod.FULL && !key.overlay()
+        ? new SurfaceSnapshot[CHUNKS * CHUNKS] : NO_DETAILS;
+  }
+
+  /** 带采样档位与图层的世界对齐瓦片坐标。 */
+  public record Key(int x, int z, AtlasLod lod, boolean overlay) {
+    /** 创建原有全精度瓦片的键。 */
+    public Key(int x, int z) {
+      this(x, z, AtlasLod.FULL, false);
+    }
+
+    /** 校验瓦片在世界坐标范围内。 */
     public Key {
-      if (Math.abs((long) x * SIZE) > 30_000_000 + SIZE
-          || Math.abs((long) z * SIZE) > 30_000_000 + SIZE) {
-        throw new IllegalArgumentException("Invalid atlas tile");
+      int span = lod.span();
+      if (Math.abs((long) x * span) > 30_000_000 + span
+          || Math.abs((long) z * span) > 30_000_000 + span
+          || overlay && lod == AtlasLod.FULL) {
+        throw new IllegalArgumentException("无效地图瓦片");
       }
     }
 
-    public int minX() { return x * SIZE; }
-    public int minZ() { return z * SIZE; }
+    /** 返回瓦片的世界边长。 */
+    public int span() {
+      return lod.span();
+    }
 
+    /** 返回瓦片西侧边界。 */
+    public int minX() {
+      return x * span();
+    }
+
+    /** 返回瓦片北侧边界。 */
+    public int minZ() {
+      return z * span();
+    }
+
+    /** 查找坐标对应的全精度瓦片。 */
     public static Key at(int blockX, int blockZ) {
-      return new Key(Math.floorDiv(blockX, SIZE), Math.floorDiv(blockZ, SIZE));
+      return at(blockX, blockZ, AtlasLod.FULL, false);
+    }
+
+    /** 查找坐标指定档位的地形或叠加层。 */
+    public static Key at(int blockX, int blockZ, AtlasLod lod, boolean overlay) {
+      return new Key(Math.floorDiv(blockX, lod.span()), Math.floorDiv(blockZ, lod.span()),
+          lod, overlay);
+    }
+
+    /** 返回覆盖当前瓦片的粗地形瓦片。 */
+    public Key atLod(AtlasLod target) {
+      return at(minX(), minZ(), target, false);
     }
   }
 
@@ -55,7 +102,8 @@ public final class AtlasTile {
   }
 
   public int columnAt(int x, int z) {
-    return index(x - key.minX(), z - key.minZ());
+    int step = key.lod().step();
+    return index(Math.floorDiv(x - key.minX(), step), Math.floorDiv(z - key.minZ(), step));
   }
 
   public void set(int i, int floor, int top, int argb, int type, int step) {
@@ -68,6 +116,10 @@ public final class AtlasTile {
 
   public void write(DataOutputStream out) throws IOException {
     out.writeBoolean(awaitingSurface);
+    if (key.overlay()) {
+      writeOverlays(out);
+      return;
+    }
     for (int i = 0; i < ground.length; i++) {
       out.writeByte(source[i]);
       if (source[i] != MISSING) {
@@ -81,10 +133,18 @@ public final class AtlasTile {
     for (int i = 0; i < details.length; i++) {
       if (details[i] != null) { explored |= 1 << i; }
     }
-    out.writeShort(explored);
-    for (var detail : details) {
-      if (detail != null) { detail.write(out); }
+    if (details.length != 0) {
+      out.writeShort(explored);
+      for (var detail : details) {
+        if (detail != null) {
+          detail.write(out);
+        }
+      }
     }
+    writeOverlays(out);
+  }
+
+  private void writeOverlays(DataOutputStream out) throws IOException {
     out.writeInt(markers.size());
     for (Marker m : markers) {
       out.writeInt(m.x); out.writeInt(m.y); out.writeInt(m.z);
@@ -99,27 +159,41 @@ public final class AtlasTile {
     }
   }
 
+  /** 解码瓦片内容。 */
   public static AtlasTile read(Key key, DataInputStream in) throws IOException {
+    return read(key, in, Integer.MAX_VALUE);
+  }
+
+  /** 解码瓦片时限制方块、路段和字符串的分配量。 */
+  public static AtlasTile read(Key key, DataInputStream in, int extraBytes) throws IOException {
     AtlasTile tile = readColumns(key, in);
-    int explored = in.readUnsignedShort();
-    for (int i = 0; i < tile.details.length; i++) {
-      if ((explored & 1 << i) != 0) { tile.details[i] = SurfaceSnapshot.read(in, true); }
+    ReadBudget budget = new ReadBudget(extraBytes);
+    if (tile.details.length != 0) {
+      int explored = in.readUnsignedShort();
+      for (int i = 0; i < tile.details.length; i++) {
+        if ((explored & 1 << i) != 0) {
+          tile.details[i] = SurfaceSnapshot.read(in, budget);
+        }
+      }
     }
-    for (int n = count(in, 4096); n > 0; n--) {
+    for (int n = budget.count(in, 4096, 128); n > 0; n--) {
       tile.markers.add(new Marker(in.readInt(), in.readInt(), in.readInt(),
-          in.readUTF(), in.readUTF()));
+          budget.string(in), budget.string(in)));
     }
-    for (int n = count(in, 16384); n > 0; n--) {
+    for (int n = budget.count(in, 16384, 72); n > 0; n--) {
       tile.roads.add(new Line(in.readInt(), in.readInt(), in.readInt(), in.readInt(),
-          in.readInt(), in.readInt(), in.readInt(), in.readUTF(), in.readFloat(), in.readFloat()));
+          in.readInt(), in.readInt(), in.readInt(), budget.string(in),
+          in.readFloat(), in.readFloat()));
     }
     return tile;
   }
 
-  /** 只解码地表列，用于已释放网格的瓦片拾取。 */
-  public static AtlasTile readColumns(Key key, DataInputStream in) throws IOException {
-    AtlasTile tile = new AtlasTile(key);
+  private static AtlasTile readColumns(Key key, DataInputStream in) throws IOException {
+    AtlasTile tile = new AtlasTile(key, !key.overlay());
     tile.awaitingSurface = in.readBoolean();
+    if (key.overlay()) {
+      return tile;
+    }
     for (int i = 0; i < tile.source.length; i++) {
       int type = in.readUnsignedByte();
       if (type > EXPLORED) {
@@ -139,4 +213,32 @@ public final class AtlasTile {
     }
     return n;
   }
+
+  static final class ReadBudget {
+    private long remaining;
+
+    ReadBudget(long remaining) {
+      this.remaining = remaining;
+    }
+
+    void take(long bytes) throws IOException {
+      remaining -= bytes;
+      if (remaining < 0) {
+        throw new IOException("地图数据超出解码预算");
+      }
+    }
+
+    int count(DataInputStream in, int max, int bytesPerItem) throws IOException {
+      int count = AtlasTile.count(in, max);
+      take((long) count * bytesPerItem);
+      return count;
+    }
+
+    String string(DataInputStream in) throws IOException {
+      String value = in.readUTF();
+      take(32L + value.length() * 2L);
+      return value;
+    }
+  }
 }
+

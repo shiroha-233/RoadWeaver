@@ -2,6 +2,7 @@ package net.shiroha233.roadweaver.client.atlas;
 
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
+import com.mojang.renderpearl.api.pipeline.BlendFunction;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
@@ -24,7 +25,8 @@ public final class AtlasPipeline {
       .withVertexBinding(0, VertexFormat.builder(1)
           .addAttribute("Minimum", GpuFormat.RGB32_FLOAT)
           .addAttribute("Maximum", GpuFormat.RGB32_FLOAT)
-          .addAttribute("Color", GpuFormat.RGBA8_UNORM).build())
+          .addAttribute("Color", GpuFormat.RGBA8_UNORM)
+          .addAttribute("FaceData", GpuFormat.R32_UINT).build())
       .withPrimitiveTopology(PrimitiveTopology.TRIANGLE_STRIP)
       .withCull(false)
       .build();
@@ -52,14 +54,29 @@ public final class AtlasPipeline {
       .withVertexShader("core/screenquad")
       .withFragmentShader(Identifier.fromNamespaceAndPath("roadweaver", "core/atlas_composite"))
       .withBindGroupLayout(BindGroupLayout.builder()
-          .withUniform("TerrainColor", UniformType.COMBINED_IMAGE_SAMPLER)
           .withUniform("TerrainDepth", UniformType.COMBINED_IMAGE_SAMPLER)
           .withUniform("OverlayColor", UniformType.COMBINED_IMAGE_SAMPLER)
           .withUniform("OverlayDepth", UniformType.COMBINED_IMAGE_SAMPLER).build())
+      .withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT))
+      .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
+      .withCull(false)
+      .build();
+
+  public static final RenderPipeline PLAYER_REGION = RenderPipeline.builder()
+      .withLocation(Identifier.fromNamespaceAndPath("roadweaver", "pipeline/atlas_player_region"))
+      .withVertexShader("core/screenquad")
+      .withFragmentShader(
+          Identifier.fromNamespaceAndPath("roadweaver", "core/atlas_player_region"))
+      .withBindGroupLayout(BindGroupLayout.builder()
+          .withUniform("AtlasPlayerRegion", UniformType.UNIFORM_BUFFER)
+          .withUniform("MapColor", UniformType.COMBINED_IMAGE_SAMPLER)
+          .withUniform("TerrainDepth", UniformType.COMBINED_IMAGE_SAMPLER).build())
       .withColorTargetState(ColorTargetState.DEFAULT)
+      .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS, true))
       .withPrimitiveTopology(PrimitiveTopology.TRIANGLES)
       .withCull(false)
       .build();
 
   private AtlasPipeline() {}
 }
+

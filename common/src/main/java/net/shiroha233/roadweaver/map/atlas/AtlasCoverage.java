@@ -1,6 +1,6 @@
 package net.shiroha233.roadweaver.map.atlas;
 
-/** Compact index of potentially populated fixed-resolution tiles in a 2048-block region. */
+/** 记录每个分区内可能有地图数据的全精度网格。 */
 public final class AtlasCoverage {
   private static final int TILES = 32;
   static final int SIZE = TILES * AtlasTile.SIZE;
@@ -17,14 +17,25 @@ public final class AtlasCoverage {
     int minX() { return x * SIZE; }
     int minZ() { return z * SIZE; }
 
+    /** 查找指定档位瓦片所在的覆盖分区。 */
     public static Key at(AtlasTile.Key tile) {
-      return new Key(Math.floorDiv(tile.x(), TILES), Math.floorDiv(tile.z(), TILES));
+      return new Key(Math.floorDiv(tile.minX(), SIZE), Math.floorDiv(tile.minZ(), SIZE));
     }
   }
 
+  /** 判断掩码是否包含指定瓦片内的任一地表网格。 */
   public static boolean contains(long[] mask, AtlasTile.Key tile) {
-    int bit = (tile.x() & (TILES - 1)) + (tile.z() & (TILES - 1)) * TILES;
-    return (mask[bit / Long.SIZE] & (1L << (bit % Long.SIZE))) != 0;
+    int step = tile.lod().step();
+    int x = Math.floorDiv(tile.minX(), AtlasTile.SIZE) & (TILES - 1);
+    int z = Math.floorDiv(tile.minZ(), AtlasTile.SIZE) & (TILES - 1);
+    long rowMask = (1L << step) - 1;
+    for (int row = z; row < z + step; row++) {
+      int bit = row * TILES + x;
+      if ((mask[bit / Long.SIZE] & (rowMask << (bit % Long.SIZE))) != 0) {
+        return true;
+      }
+    }
+    return false;
   }
 
   final Key key;
@@ -52,3 +63,4 @@ public final class AtlasCoverage {
     return true;
   }
 }
+

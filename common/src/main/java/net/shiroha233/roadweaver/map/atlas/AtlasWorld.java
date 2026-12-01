@@ -62,6 +62,7 @@ public final class AtlasWorld {
   private final Path root;
   final ExplorationIndex exploration;
   final SampleCatalog samples;
+  final AtlasLodStore lod;
   final AreaRevisions surfaceRevisions = new AreaRevisions();
   final AreaRevisions roadRevisions = new AreaRevisions();
   final AtlasRequests.Versions versions = new AtlasRequests.Versions();
@@ -71,6 +72,7 @@ public final class AtlasWorld {
       .build();
   private final Set<Long> observed = ConcurrentHashMap.newKeySet();
   private final LinkedHashSet<Long> dirty = new LinkedHashSet<>();
+  private final LinkedHashSet<Long> coarseDirty = new LinkedHashSet<>();
   private final CaptureBudget copies = new CaptureBudget();
   private final AtomicBoolean flushing = new AtomicBoolean();
   private volatile boolean closed;
@@ -81,6 +83,7 @@ public final class AtlasWorld {
     ExplorationIndex previous = CLOSING.remove(root);
     exploration = previous == null ? new ExplorationIndex(root.resolve("players")) : previous;
     samples = new SampleCatalog(level);
+    lod = new AtlasLodStore(this, root);
   }
 
   /** 初始化地图会话，并在服务端线程导入旧存档的结构数据。 */
@@ -112,6 +115,7 @@ public final class AtlasWorld {
       world.exploration.record(player.getUUID(), pos.x(), pos.z());
       if (world.observed.add(pos.pack())) {
         world.dirty.add(pos.pack());
+        world.coarseDirty.add(pos.pack());
         world.surfaceRevisions.change(pos.x(), pos.z());
       }
     }
@@ -140,6 +144,7 @@ public final class AtlasWorld {
     long key = ChunkPos.pack(cx, cz);
     if (observed.contains(key)) {
       dirty.add(key);
+      coarseDirty.add(key);
     }
   }
 
@@ -149,11 +154,15 @@ public final class AtlasWorld {
       AtlasWorld world = find(level);
       if (world != null) {
         ChunkPos pos = chunk.getPos();
-        if (world.observed.remove(pos.pack())) {
+        long key = pos.pack();
+        if (world.observed.remove(key)) {
           world.surfaceRevisions.change(pos.x(), pos.z());
         }
-        if (world.dirty.remove(pos.pack())) {
+        if (world.dirty.remove(key)) {
           world.tryCapture(chunk, level.getServer().getTickCount());
+        }
+        if (world.coarseDirty.remove(key) && world.lod.canOffer(key)) {
+          world.captureCoarse(chunk);
         }
       }
     }
@@ -166,6 +175,20 @@ public final class AtlasWorld {
       return;
     }
     int tick = level.getServer().getTickCount();
+    AtlasRequests.tick(level);
+    long start = System.nanoTime();
+    for (int i = 0; i < 8 && !world.coarseDirty.isEmpty() && world.lod.hasQueueSpace()
+        && System.nanoTime() - start < 750_000; i++) {
+      long key = world.coarseDirty.removeFirst();
+      var chunk = level.getChunkSource().getChunkNow(ChunkPos.getX(key), ChunkPos.getZ(key));
+      if (chunk != null && !world.captureCoarse(chunk)) {
+        world.coarseDirty.addFirst(key);
+        break;
+      }
+    }
+    if (tick % 4 == 0) {
+      world.lod.flush();
+    }
     if (tick % 20 == 0 && world.flushing.compareAndSet(false, true)) {
       WRITER.execute(() -> {
         try {
@@ -181,6 +204,16 @@ public final class AtlasWorld {
       if (chunk != null) {
         world.tryCapture(chunk, tick);
       }
+    }
+  }
+
+  private boolean captureCoarse(LevelChunk chunk) {
+    try {
+      var summary = AtlasLodStore.capture(chunk);
+      return summary == null || lod.offer(chunk.getPos(), summary);
+    } catch (RuntimeException failure) {
+      LOG.debug("复制地图粗地表失败 {}", chunk.getPos(), failure);
+      return true;
     }
   }
 
@@ -246,6 +279,7 @@ public final class AtlasWorld {
         FileStorageIO.writeBytesAtomic(path, bytes.toByteArray());
         publishSurface(root, pos, snapshot);
       }
+      lod.backfill(pos, snapshot);
     } catch (IOException | RuntimeException failure) {
       LOG.warn("保存地表快照失败 {}", pos, failure);
       if (!closed) {
@@ -257,6 +291,14 @@ public final class AtlasWorld {
       }
     } finally {
       PENDING_CAPTURES.decrementAndGet();
+    }
+  }
+
+  static synchronized void publishCoarse(Path root, int x, int z) {
+    for (AtlasWorld world : WORLDS.values()) {
+      if (world.lod.sameRoot(root)) {
+        world.lod.changed(x, z);
+      }
     }
   }
 
@@ -309,7 +351,8 @@ public final class AtlasWorld {
         try (var in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(
             Files.newInputStream(path))))) {
           int magic = in.readInt();
-          if ((magic != MAGIC && magic != LEGACY_MAGIC) || in.readInt() != cx || in.readInt() != cz) {
+          if ((magic != MAGIC && magic != LEGACY_MAGIC)
+              || in.readInt() != cx || in.readInt() != cz) {
             return null;
           }
           var value = SurfaceSnapshot.readStored(in, detail, magic == MAGIC);
@@ -328,7 +371,7 @@ public final class AtlasWorld {
     }
   }
 
-  private Path surfacePath(int cx, int cz) {
+  Path surfacePath(int cx, int cz) {
     return root.resolve("surface").resolve((cx >> 5) + "." + (cz >> 5))
         .resolve(((cx & 31) + (cz & 31) * 32) + ".rws");
   }
@@ -337,8 +380,11 @@ public final class AtlasWorld {
   public static synchronized void close(ServerLevel level) {
     AtlasWorld world = WORLDS.remove(level);
     if (world != null) {
+      AtlasRequests.close(level);
       world.closed = true;
+      world.lod.close();
       world.dirty.clear();
+      world.coarseDirty.clear();
       world.observed.clear();
       world.surfaces.invalidateAll();
       CLOSING.put(world.root, world.exploration);
@@ -390,3 +436,4 @@ public final class AtlasWorld {
     }
   }
 }
+

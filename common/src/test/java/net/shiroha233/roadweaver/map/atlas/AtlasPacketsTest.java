@@ -15,6 +15,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.util.UUID;
 import net.minecraft.network.FriendlyByteBuf;
+import net.shiroha233.roadweaver.network.payload.AtlasPackets.Cancel;
 import net.shiroha233.roadweaver.network.payload.AtlasPackets.Coverage;
 import net.shiroha233.roadweaver.network.payload.AtlasPackets.Part;
 import net.shiroha233.roadweaver.network.payload.AtlasPackets.Request;
@@ -22,13 +23,15 @@ import org.junit.jupiter.api.Test;
 
 class AtlasPacketsTest {
   @Test void tileVersionsSurviveTheRequestAndFragmentCodecs() {
-    var key = new AtlasTile.Key(-2, 3);
+    var key = new AtlasTile.Key(-2, 3, AtlasLod.EIGHT, true);
     var request = new Request(12, key, 4_000_000_000L);
     var buffer = new FriendlyByteBuf(Unpooled.buffer());
     try {
       Request.CODEC.encode(buffer, request);
+      Cancel.CODEC.encode(buffer, new Cancel(request.seq()));
       Part.CODEC.encode(buffer, new Part(12, request.knownRevision(), 1, 2, new byte[] {4}));
       assertEquals(request, Request.CODEC.decode(buffer));
+      assertEquals(new Cancel(request.seq()), Cancel.CODEC.decode(buffer));
       Part decoded = Part.CODEC.decode(buffer);
       assertEquals(request.knownRevision(), decoded.revision());
       assertEquals(1, decoded.index());
@@ -99,10 +102,10 @@ class AtlasPacketsTest {
   }
 
   @Test void aPreviewCanBeDisplayedWhileAnExploredSurfaceIsPending() throws Exception {
-    var key = new AtlasTile.Key(-2, 3);
+    var key = new AtlasTile.Key(-2, 3, AtlasLod.SIXTEEN, false);
     var preview = new AtlasTile(key);
     int column = AtlasTile.index(1, 4);
-    preview.set(column, 59, 63, 0xff7d9d59, AtlasTile.SEED, 1);
+    preview.set(column, 59, 63, 0xff7d9d59, AtlasTile.SEED, 16);
     preview.awaitingSurface = true;
     var bytes = new ByteArrayOutputStream();
     try (var out = new DataOutputStream(bytes)) {
@@ -114,7 +117,28 @@ class AtlasPacketsTest {
       assertEquals(AtlasTile.SEED, decoded.source[column]);
       assertEquals(59, decoded.ground[column]);
       assertEquals(63, decoded.surface[column]);
+      assertEquals(16, decoded.precision[column]);
+      assertEquals(0, decoded.details.length);
+      assertEquals(-1, in.read());
+    }
+  }
+
+  @Test
+  void overlayPayloadKeepsWorldCoordinatesWithoutTerrainColumns() throws Exception {
+    var key = AtlasTile.Key.at(-2000, 5, AtlasLod.EIGHT, true);
+    var tile = new AtlasTile(key);
+    var marker = new AtlasTile.Marker(-2000, 67, 5, "village", "predicted");
+    tile.markers.add(marker);
+    var bytes = new ByteArrayOutputStream();
+    try (var out = new DataOutputStream(bytes)) {
+      tile.write(out);
+    }
+    try (var in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+      var decoded = AtlasTile.read(key, in);
+      assertEquals(marker, decoded.markers.getFirst());
+      assertEquals(0, decoded.source.length);
       assertEquals(-1, in.read());
     }
   }
 }
+

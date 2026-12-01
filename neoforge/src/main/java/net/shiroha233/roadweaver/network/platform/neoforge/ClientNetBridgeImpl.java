@@ -11,6 +11,11 @@ public final class ClientNetBridgeImpl {
         MapNetwork.requestAtlas(request);
     }
 
+  /** 取消旧视口中仍未完成的地图请求。 */
+  public static void cancelAtlas(AtlasPackets.Cancel request) {
+    MapNetwork.cancelAtlas(request);
+  }
+
     public static void requestAtlasCoverage(AtlasPackets.CoverageRequest request) {
         MapNetwork.requestAtlasCoverage(request);
     }
@@ -19,3 +24,4 @@ public final class ClientNetBridgeImpl {
         MapNetwork.requestRawPathDebug(requestSeq, dimensionId);
     }
 }
+

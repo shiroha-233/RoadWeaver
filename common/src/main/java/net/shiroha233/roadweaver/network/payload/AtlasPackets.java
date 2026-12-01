@@ -5,6 +5,7 @@ import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.Identifier;
 import net.shiroha233.roadweaver.map.atlas.AtlasCoverage;
+import net.shiroha233.roadweaver.map.atlas.AtlasLod;
 import net.shiroha233.roadweaver.map.atlas.AtlasTile;
 
 /** 有界的只读地图请求、压缩回包分片与权限同步。 */
@@ -12,6 +13,7 @@ public final class AtlasPackets {
   public static final int PART = 48 * 1024;
   public static final int MAX_PARTS = 128;
   public static final int MAX_TILE_REQUESTS = 24;
+  public static final int RESERVED_PREVIEWS = 4;
   public static final int MAX_COVERAGE_REQUESTS = 4;
   public static final long NO_REVISION = 0;
 
@@ -21,12 +23,29 @@ public final class AtlasPackets {
 
   public record Request(int seq, AtlasTile.Key key, long knownRevision)
       implements CustomPacketPayload {
-    public static final Type<Request> TYPE = id("atlas_request_v6");
+    public static final Type<Request> TYPE = id("atlas_request_v7");
     public static final StreamCodec<FriendlyByteBuf, Request> CODEC = StreamCodec.of((b, p) -> {
-      b.writeInt(p.seq); b.writeInt(p.key.x()); b.writeInt(p.key.z());
+      b.writeInt(p.seq);
+      b.writeInt(p.key.x());
+      b.writeInt(p.key.z());
+      b.writeByte(p.key.lod().step());
+      b.writeBoolean(p.key.overlay());
       b.writeLong(p.knownRevision);
-    }, b -> new Request(b.readInt(), new AtlasTile.Key(b.readInt(), b.readInt()), b.readLong()));
+    }, b -> new Request(b.readInt(), new AtlasTile.Key(b.readInt(), b.readInt(),
+        AtlasLod.ofStep(b.readUnsignedByte()), b.readBoolean()), b.readLong()));
     @Override public Type<Request> type() { return TYPE; }
+  }
+
+  /** 客户端通知服务端终止过期瓦片请求。 */
+  public record Cancel(int seq) implements CustomPacketPayload {
+    public static final Type<Cancel> TYPE = id("atlas_cancel");
+    public static final StreamCodec<FriendlyByteBuf, Cancel> CODEC =
+        StreamCodec.of((b, p) -> b.writeInt(p.seq), b -> new Cancel(b.readInt()));
+
+    @Override
+    public Type<Cancel> type() {
+      return TYPE;
+    }
   }
 
   public record Part(int seq, long revision, int index, int count, byte[] bytes)
@@ -44,7 +63,7 @@ public final class AtlasPackets {
     public boolean unchanged() { return count == 1 && bytes.length == 0; }
     public static Part retry(int seq) { return new Part(seq, NO_REVISION, 0, 0, new byte[0]); }
     public static Part unchanged(int seq) { return new Part(seq, NO_REVISION, 0, 1, new byte[0]); }
-    public static final Type<Part> TYPE = id("atlas_tile_v6");
+    public static final Type<Part> TYPE = id("atlas_tile_v7");
     public static final StreamCodec<FriendlyByteBuf, Part> CODEC = StreamCodec.of((b, p) -> {
       b.writeInt(p.seq); b.writeLong(p.revision);
       b.writeByte(p.index); b.writeByte(p.count); b.writeByteArray(p.bytes);
@@ -55,9 +74,12 @@ public final class AtlasPackets {
 
   public record CoverageRequest(int seq, AtlasCoverage.Key key) implements CustomPacketPayload {
     public static final Type<CoverageRequest> TYPE = id("atlas_coverage_request_v2");
-    public static final StreamCodec<FriendlyByteBuf, CoverageRequest> CODEC = StreamCodec.of((b, p) -> {
-      b.writeInt(p.seq); b.writeInt(p.key.x()); b.writeInt(p.key.z());
-    }, b -> new CoverageRequest(b.readInt(), new AtlasCoverage.Key(b.readInt(), b.readInt())));
+    public static final StreamCodec<FriendlyByteBuf, CoverageRequest> CODEC =
+        StreamCodec.of((b, p) -> {
+          b.writeInt(p.seq);
+          b.writeInt(p.key.x());
+          b.writeInt(p.key.z());
+        }, b -> new CoverageRequest(b.readInt(), new AtlasCoverage.Key(b.readInt(), b.readInt())));
     @Override public Type<CoverageRequest> type() { return TYPE; }
   }
 
@@ -93,3 +115,4 @@ public final class AtlasPackets {
 
   private AtlasPackets() {}
 }
+
