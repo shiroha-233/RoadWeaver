@@ -854,8 +854,20 @@ class SeedTerrainTest {
   }
 
   @Test
+  void seedSamplingDefaultsToEnabledAndPreservesExplicitOptOut() {
+    var gson = new Gson();
+    assertTrue(new ModConfig().experimental().enabled());
+    assertTrue(gson.fromJson("{}", ModConfig.class).experimental().enabled());
+    assertTrue(gson.fromJson("{\"experimental\":{}}", ModConfig.class).experimental().enabled());
+    var disabled = gson.fromJson("{\"experimental\":{\"enabled\":false}}", ModConfig.class);
+    disabled.sanitize();
+    assertFalse(disabled.experimental().enabled());
+  }
+
+  @Test
   void modeAndSettingsSurviveQueueAndRestart() {
     ModConfig cfg = new ModConfig();
+    cfg.experimental().setEnabled(false);
     var old = RoadTaskSettings.capture(cfg);
     cfg.experimental().setEnabled(true);
     assertEquals(4, cfg.experimental().pathfinding().effectiveAStarStep());

@@ -292,6 +292,7 @@
   "tip.roadweaver.loading.4": "初始加载是为了确保你进入世界时有完整的道路。",
   "tip.roadweaver.loading.5": "不要 tp 到未铺设的道路区域！",
   "tip.roadweaver.loading.tectonic": "您已加入 Tectonic 地形模组，会严重拖慢寻路速度，请耐心等待喵......",
+  "tip.roadweaver.loading.seed_prediction": "您已启用实验性种子地形采样功能，如遇异常，请关闭选项后重进。",
   "gui.roadweaver.preset_editor.title": "自定义道路材质预设",
   "gui.roadweaver.preset_editor.search": "搜索方块...",
   "gui.roadweaver.preset_editor.name": "预设名称",

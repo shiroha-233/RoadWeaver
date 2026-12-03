@@ -8,7 +8,7 @@ public final class ExperimentalRoadConfig {
     OPENCL
   }
 
-  private volatile boolean enabled;
+  private volatile boolean enabled = true;
   private volatile SeedSamplingBackend seedSamplingBackend;
   private PlanningConfig planning = new PlanningConfig();
   private PathfindingCostConfig pathfinding = PathfindingCostConfig.forPrediction();

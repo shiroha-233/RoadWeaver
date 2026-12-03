@@ -28,7 +28,7 @@ allprojects {
 	apply plugin: 'architectury-plugin'
 
 	group = 'net.shiroha233.roadweaver'
-	version = '2.3.2-26.3'
+	version = '2.3.3-26.3'
 
 	configurations {
 		common {
@@ -163,3 +163,4 @@ tasks.register('dumpCommonClasspath') {
 		println "classpath written by :common:dumpClasspath"
 	}
 }
+

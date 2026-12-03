@@ -294,6 +294,7 @@
   "tip.roadweaver.loading.4": "Initial loading is to ensure you have a complete road when entering the world.",
   "tip.roadweaver.loading.5": "Don't tp into the area where the road has not been paved!",
   "tip.roadweaver.loading.tectonic": "Tectonic is installed. It can severely slow down pathfinding, so please be patient...",
+  "tip.roadweaver.loading.seed_prediction": "Experimental seed terrain sampling is enabled. If you encounter issues, disable the option and rejoin the world.",
   "gui.roadweaver.preset_editor.title": "Custom Road Material Preset",
   "gui.roadweaver.preset_editor.search": "Search blocks...",
   "gui.roadweaver.preset_editor.name": "Preset name",
