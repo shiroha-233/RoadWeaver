@@ -12,6 +12,7 @@ import net.shiroha233.roadweaver.network.neoforge.MapNetwork;
 import net.shiroha233.roadweaver.persistence.files.FileBackedAccurateSampleStore;
 import net.shiroha233.roadweaver.planning.neoforge.ServerPlanningHooks;
 import net.shiroha233.roadweaver.terrain.accurate.AccurateSampleStoreProviders;
+import net.shiroha233.roadweaver.terrain.prediction.SeedTerrainService;
 import net.shiroha233.roadweaver.worldgen.road.neoforge.RoadFeatureRegistry;
 import net.shiroha233.roadweaver.worldgen.structure.neoforge.StructureRegistry;
 import org.slf4j.Logger;
@@ -30,6 +31,7 @@ public class RoadWeaver {
         LOGGER.info("Initializing RoadWeaver (NeoForge)...");
 
         ConfigService.load();
+        SeedTerrainService.prewarmConfiguredGpu();
         AccurateSampleStoreProviders.install(level -> FileBackedAccurateSampleStore.create(level));
 
         StructureRegistry.register(modEventBus);
@@ -64,3 +66,4 @@ public class RoadWeaver {
         }
     }
 }
+

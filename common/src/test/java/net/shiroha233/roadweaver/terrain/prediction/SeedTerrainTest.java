@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.google.gson.Gson;
@@ -14,13 +15,19 @@ import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryType;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.TreeMap;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.SharedConstants;
@@ -52,11 +59,17 @@ import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.NoiseRouter;
 import net.minecraft.world.level.levelgen.NoiseSettings;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunctions;
+import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.densityfunction.TilingMode;
+import net.minecraft.world.level.levelgen.synth.BlendedNoise;
 import net.shiroha233.roadweaver.config.ModConfig;
 import net.shiroha233.roadweaver.config.RoadTaskSettings;
+import net.shiroha233.roadweaver.config.sub.ExperimentalRoadConfig.SeedSamplingBackend;
 import net.shiroha233.roadweaver.config.sub.TerrainSamplingMode;
 import net.shiroha233.roadweaver.core.model.ConnectionStatus;
 import net.shiroha233.roadweaver.core.model.PlannedPathKey;
@@ -109,7 +122,7 @@ class SeedTerrainTest {
   }
 
   @Test
-  void aRareSignChangeOrAnotherGridRequiresTheVanillaGenerator() {
+  void aRareSignChangeUsesTheFullDensityGraph() {
     var slope = DensityFunctions.yClampedGradient(-16, 16, 20.25f, -11.75f);
     var grid = DensityFunctions.interpolated(slope, 4, 8);
     var x = DensityFunctions.gradient(Direction.Axis.X, TilingMode.CLAMP_TO_EDGE,
@@ -121,12 +134,158 @@ class SeedTerrainTest {
     Assertions.assertNull(SurfaceDensity.compile(density, world.random()));
     var tile = world.predictor().predict(0, 0);
     for (int bx : List.of(36, 37, 38)) {
-      assertEquals(world.generator().getBaseHeight(
-          bx, 127, Heightmap.Types.OCEAN_FLOOR_WG, world.height(), world.random()),
-          tile.ground(bx, 127));
+      assertEquals(world.floorAt(bx, 127), tile.ground(bx, 127));
     }
-    var twoGrids = grid.add(DensityFunctions.interpolated(slope, 6, 10));
-    Assertions.assertNull(SurfaceDensity.compile(twoGrids, world.random()));
+  }
+
+  @Test
+  void differentGridsPreserveTheHighestGroundAcrossNegativeTileSeams() {
+    var ground = DensityFunctions.interpolated(
+        DensityFunctions.yClampedGradient(-16, -8, 1, -1), 4, 8);
+    var sky = DensityFunctions.interpolated(DensityFunctions.min(
+        DensityFunctions.yClampedGradient(-8, 8, -1, 1),
+        DensityFunctions.yClampedGradient(8, 16, 1, -1)), 6, 10);
+    var x = DensityFunctions.gradient(Direction.Axis.X, TilingMode.CLAMP_TO_EDGE,
+        -270, -240, -270, -240);
+    var skyIsland = DensityFunctions.rangeChoice(x, -258, -253, sky, DensityFunctions.constant(-1));
+    var density = DensityFunctions.max(ground, skyIsland);
+    var world = testWorld(density, false);
+    assertNull(SurfaceDensity.compile(density, world.random()));
+    var predictor = world.predictor();
+    for (int tz = -2; tz <= -1; tz++) {
+      for (int tx = -2; tx <= -1; tx++) {
+        var tile = predictor.predict(tx, tz);
+        for (int z = Math.max(-260, tz * 256); z < Math.min(-250, (tz + 1) * 256); z++) {
+          for (int bx = Math.max(-260, tx * 256); bx < Math.min(-250, (tx + 1) * 256); bx++) {
+            assertEquals(world.floorAt(bx, z), tile.ground(bx, z), bx + ", " + z);
+          }
+        }
+      }
+    }
+    assertEquals(-12, world.floorAt(-260, -256));
+    assertTrue(world.floorAt(-256, -256) > 8);
+  }
+
+  @Test
+  void boundedCpuSamplingPreservesAnIslandBehindADifferentGrid() {
+    var noise = new BlendedNoise(0.25, 0.125, 80, 160, 8);
+    var slope = DensityFunctions.yClampedGradient(-16, -8, 2, -2);
+    var sky = DensityFunctions.min(
+        DensityFunctions.yClampedGradient(0, 8, -2, 2),
+        DensityFunctions.yClampedGradient(8, 16, 2, -2));
+    var land = DensityFunctions.interpolated(DensityFunctions.max(slope, sky).add(noise), 4, 8);
+    var x = DensityFunctions.gradient(Direction.Axis.X, TilingMode.CLAMP_TO_EDGE,
+        -270, -240, -270, -240);
+    var cap = DensityFunctions.interpolated(
+        DensityFunctions.rangeChoice(x, -258, -253, sky, slope).add(0.25F), 6, 10);
+    var world = testWorld(DensityFunctions.min(land, cap), true);
+    try (var predictor = world.predictor()) {
+      assertTrue(predictor.usesBoundedSampling());
+      assertEquals("", predictor.deviceName());
+      for (int tx : List.of(-2, -1)) {
+        var tile = predictor.predict(tx, -1);
+        for (int z : List.of(-256, -252, -251, -235, -1)) {
+          for (int bx = Math.max(-260, tx * 256); bx < Math.min(-250, (tx + 1) * 256); bx++) {
+            assertEquals(world.floorAt(bx, z), tile.ground(bx, z), bx + ", " + z);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void boundedSamplingPreservesFloatAccumulationAcrossDifferentGridHeights() {
+    var terrain = DensityFunctions.interpolated(
+        DensityFunctions.yClampedGradient(0, 16, 2, 1), 4, 4);
+    var cave = DensityFunctions.interpolated(
+        DensityFunctions.yClampedGradient(0, 8, 0.1F, -0.1F), 4, 8);
+    var world = testWorld(DensityFunctions.min(terrain, cave), false);
+    try (var predictor = world.predictor()) {
+      assertTrue(predictor.usesBoundedSampling());
+      int expected = world.floorAt(-1, -3);
+      assertEquals(5, expected);
+      assertEquals(expected, predictor.predict(-1, -1).ground(-1, -3));
+    }
+  }
+
+  @Test
+  @EnabledIfEnvironmentVariable(named = "ROADWEAVER_SEED_OPENCL_TEST", matches = "true")
+  void seedPredictorAppliesBackendChangesBetweenTiles(@TempDir Path binaryCache) {
+    var slope = DensityFunctions.yClampedGradient(-16, 16, 1.25F, -0.75F);
+    var grid = DensityFunctions.interpolated(slope, 4, 8);
+    var cap = DensityFunctions.interpolated(slope.add(0.25F), 6, 10);
+    var world = testWorld(DensityFunctions.min(grid, cap), false);
+    var config = new ModConfig();
+    var experimental = config.experimental();
+    experimental.setSeedSamplingBackend(SeedSamplingBackend.CPU);
+    String cacheProperty = "roadweaver.opencl.cacheDirectory";
+    String previousCache = System.setProperty(cacheProperty, binaryCache.toString());
+    try (var predictor = new SeedTerrainPredictor(world.generator(), world.random(), world.height(),
+        () -> experimental.seedSamplingBackend(config.performance())
+            == SeedSamplingBackend.OPENCL)) {
+      assertTrue(predictor.usesBoundedSampling());
+      assertEquals(world.floorAt(0, 0), predictor.predict(0, 0).ground(0, 0));
+      assertEquals("", predictor.deviceName());
+
+      experimental.setSeedSamplingBackend(SeedSamplingBackend.OPENCL);
+      assertTimeoutPreemptively(Duration.ofSeconds(15), () -> {
+        assertEquals(world.floorAt(256, 0), predictor.predict(1, 0).ground(256, 0));
+        assertFalse(predictor.deviceName().isEmpty());
+      });
+      assertEquals(world.floorAt(512, 0), predictor.predict(2, 0).ground(512, 0));
+      String device = predictor.deviceName();
+      assertFalse(device.isEmpty());
+
+      experimental.setSeedSamplingBackend(SeedSamplingBackend.CPU);
+      assertEquals(world.floorAt(-256, 0), predictor.predict(-1, 0).ground(-256, 0));
+      assertEquals("", predictor.deviceName());
+
+      experimental.setSeedSamplingBackend(SeedSamplingBackend.OPENCL);
+      assertEquals(world.floorAt(-512, 0), predictor.predict(-2, 0).ground(-512, 0));
+      assertEquals(device, predictor.deviceName());
+    } finally {
+      if (previousCache == null) {
+        System.clearProperty(cacheProperty);
+      } else {
+        System.setProperty(cacheProperty, previousCache);
+      }
+    }
+  }
+
+  @Test
+  @EnabledIfEnvironmentVariable(named = "ROADWEAVER_SEED_OPENCL_TEST", matches = "true")
+  void vanillaOverworldUsesOpenClOnFirstTile(@TempDir Path binaryCache) {
+    var world = vanillaWorld();
+    var settings = world.generator().generatorSettings().value();
+    Assertions.assertNotNull(
+        SurfaceDensity.compile(settings.noiseRouter().finalDensity(), world.random()));
+    String cacheProperty = "roadweaver.opencl.cacheDirectory";
+    String previousCache = System.setProperty(cacheProperty, binaryCache.toString());
+    try (var cpu = world.predictor();
+        var gpu = new SeedTerrainPredictor(
+            world.generator(), world.random(), world.height(), () -> true)) {
+      assertEquals("", gpu.deviceName());
+      assertTimeoutPreemptively(Duration.ofSeconds(30), () -> {
+        for (int tx : List.of(-2, -1, 27)) {
+          var predicted = gpu.predict(tx, -1);
+          assertFalse(gpu.deviceName().isEmpty(), "No GPU sampling for tile " + tx);
+          var expected = cpu.predict(tx, -1);
+          int x0 = tx * PredictedTile.SIZE;
+          for (int z = -PredictedTile.SIZE; z < 0; z++) {
+            for (int x = x0; x < x0 + PredictedTile.SIZE; x++) {
+              assertEquals(expected.ground(x, z), predicted.ground(x, z));
+              assertEquals(expected.biome(x, z), predicted.biome(x, z));
+            }
+          }
+        }
+      });
+    } finally {
+      if (previousCache == null) {
+        System.clearProperty(cacheProperty);
+      } else {
+        System.setProperty(cacheProperty, previousCache);
+      }
+    }
   }
 
   @Test
@@ -188,14 +347,48 @@ class SeedTerrainTest {
   void unknownDensityUsesGeneratorAquifersForTheOceanFloor() {
     var positive = DensityFunctions.interpolated(DensityFunctions.constant(1), 4, 8);
     var world = testWorld(DensityFunctions.min(positive, DensityFunctions.constant(-1)), true);
-    var tile = world.predictor().predict(0, 0);
-    for (int z : List.of(0, 16, 255)) {
-      for (int x : List.of(0, 16, 255)) {
-        int floor = world.generator().getBaseHeight(
-            x, z, Heightmap.Types.OCEAN_FLOOR_WG, world.height(), world.random());
-        assertEquals(floor, tile.ground(x, z));
+    var rows = new ArrayList<Integer>();
+    var tile = world.predictor().predict(-1, -1, rows::add);
+    var expectedRows = new ArrayList<Integer>();
+    for (int row = 5; row < 256; row += 16) {
+      expectedRows.add(row);
+    }
+    expectedRows.add(256);
+    assertEquals(expectedRows, rows);
+    for (int z : List.of(-256, -252, -251, -236, -235, -1)) {
+      for (int x : List.of(-256, -252, -251, -236, -235, -1)) {
+        assertEquals(world.floorAt(x, z), tile.ground(x, z), x + ", " + z);
       }
     }
+  }
+
+  @Test
+  void aquiferGroupsReadTheSameQuartSurfaceVolumeAcrossATile() {
+    var world = testWorld(DensityFunctions.zero(), true);
+    var settings = world.generator().generatorSettings().value();
+    var context = SamplerContext.builder().build();
+    var calls = new AtomicInteger();
+    var levels = new DensitySampler() {
+      @Override
+      public void sampleVolume(SamplerContext ctx, DensityBuffer output, DensityVolume volume) {
+        calls.incrementAndGet();
+        output.setRange(0, volume.size(), -4);
+      }
+
+      @Override
+      public float sampleValue(SamplerContext ctx, int x, int y, int z) {
+        return -4;
+      }
+    }.bind(context);
+    var aquifers = new BaseColumnAquifers(settings, world.random(), false);
+    var tile = aquifers.bind(context, function -> levels,
+        new DensityVolume(256, 32, 256, -256, -16, -256));
+
+    tile.group(new DensityVolume(5, 32, 5, -256, -16, -256));
+    tile.group(new DensityVolume(16, 32, 16, -251, -16, -251));
+    tile.group(new DensityVolume(11, 32, 11, -11, -16, -11));
+
+    assertEquals(1, calls.get());
   }
 
   @Test
@@ -255,6 +448,23 @@ class SeedTerrainTest {
     SeedTerrainPredictor predictor() {
       return new SeedTerrainPredictor(generator, random, height);
     }
+
+    int floorAt(int x, int z) {
+      return generator.getBaseHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, height, random);
+    }
+  }
+
+  private static TestWorld vanillaWorld() {
+    var settings = registries.lookupOrThrow(Registries.NOISE_SETTINGS)
+        .getOrThrow(NoiseGeneratorSettings.OVERWORLD);
+    var source = MultiNoiseBiomeSource.createFromPreset(registries.lookupOrThrow(
+        Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST)
+        .getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
+    var random =
+        RandomState.create(registries.lookupOrThrow(Registries.NOISE), 42, settings.value());
+    var bounds = settings.value().noiseSettings();
+    var height = LevelHeightAccessor.create(bounds.minY(), bounds.height());
+    return new TestWorld(new NoiseBasedChunkGenerator(source, settings), random, height);
   }
 
   private static TestWorld testWorld(DensityFunction density, boolean aquifers) {
@@ -303,7 +513,7 @@ class SeedTerrainTest {
       assertTrue(paths.load(key, currentPath).isEmpty());
     }
     try (var cache = new PredictionStore(dir.resolve(current.namespace()), current.namespace(),
-        1, (x, z) -> new PredictedTile(), 1)) {
+        1, (x, z, rows) -> new PredictedTile(), 1)) {
       cache.indexExistingTiles();
       assertFalse(cache.hasAnyTile(0, 0, 0, 0));
       cache.tile(0, 0);
@@ -314,7 +524,7 @@ class SeedTerrainTest {
   @Test
   void overlappingRectanglesSurviveRestartAndCorruption(@TempDir Path dir) throws Exception {
     AtomicInteger calls = new AtomicInteger();
-    PredictionStore.Generator gen = (x, z) -> {
+    PredictionStore.Generator gen = (x, z, rows) -> {
       calls.incrementAndGet();
       var tile = new PredictedTile();
       tile.set(-1, -1, 75, 0);
@@ -337,11 +547,147 @@ class SeedTerrainTest {
       assertEquals(75, store.tile(-1, -1).ground(-1, -1));
       assertEquals(5, calls.get());
     }
-    try (var store = new PredictionStore(dir, "b", 1, (x, z) -> {
+    try (var store = new PredictionStore(dir, "b", 1, (x, z, rows) -> {
       throw new IllegalStateException("Unsupported terrain");
     }, 1)) {
       assertThrows(CompletionException.class, () -> store.prepare(0, 0, 1, 1, n -> {}).join());
     }
+  }
+
+  @Test
+  void bandProgressCountsOnlyRequestedColumnsAndWaitersReuseTheTile(@TempDir Path dir)
+      throws Exception {
+    AtomicInteger calls = new AtomicInteger();
+    var firstBand = new CompletableFuture<Void>();
+    var finish = new CompletableFuture<Void>();
+    PredictionStore.Generator generator = (x, z, rows) -> {
+      calls.incrementAndGet();
+      rows.accept(1);
+      rows.accept(5);
+      firstBand.complete(null);
+      finish.orTimeout(10, TimeUnit.SECONDS).join();
+      rows.accept(21);
+      rows.accept(256);
+      return new PredictedTile();
+    };
+    try (var store = new PredictionStore(dir, "bands", 1, generator, 2)) {
+      AtomicLong firstCount = new AtomicLong();
+      AtomicLong secondCount = new AtomicLong();
+      var first = store.prepare(-252, -254, -249, -249, firstCount::addAndGet);
+      CompletableFuture<Void> second;
+      try {
+        firstBand.get(5, TimeUnit.SECONDS);
+        second = store.prepare(-251, -253, -248, -247, secondCount::addAndGet);
+        assertEquals(12, firstCount.get());
+        assertEquals(0, secondCount.get());
+        assertNull(store.readExisting(-1, -1));
+      } finally {
+        finish.complete(null);
+      }
+      CompletableFuture.allOf(first, second).get(5, TimeUnit.SECONDS);
+      assertEquals(24, firstCount.get());
+      assertEquals(28, secondCount.get());
+      assertEquals(1, calls.get());
+      store.prepare(-251, -253, -248, -247, secondCount::addAndGet).get(5, TimeUnit.SECONDS);
+      assertEquals(56, secondCount.get());
+    }
+    try (var store = new PredictionStore(dir, "bands", 1, generator, 1)) {
+      AtomicLong cachedCount = new AtomicLong();
+      store.prepare(-252, -254, -249, -249, cachedCount::addAndGet).get(5, TimeUnit.SECONDS);
+      assertEquals(24, cachedCount.get());
+      assertEquals(1, calls.get());
+    }
+  }
+
+  @Test
+  void cancellingDuringSamplingDoesNotPublishAPartialTile(@TempDir Path dir) throws Exception {
+    var firstBand = new CompletableFuture<Void>();
+    var finish = new CountDownLatch(1);
+    AtomicLong columns = new AtomicLong();
+    PredictionStore.Generator generator = (x, z, rows) -> {
+      rows.accept(16);
+      firstBand.complete(null);
+      try {
+        finish.await(10, TimeUnit.SECONDS);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+      }
+      rows.accept(32);
+      return new PredictedTile();
+    };
+    CompletableFuture<Void> prepared;
+    try (var store = new PredictionStore(dir, "cancelled", 1, generator, 1)) {
+      prepared = store.prepare(0, 0, 255, 255, columns::addAndGet);
+      firstBand.get(5, TimeUnit.SECONDS);
+      assertEquals(4096, columns.get());
+    } finally {
+      finish.countDown();
+    }
+    var failed = assertThrows(ExecutionException.class, () -> prepared.get(5, TimeUnit.SECONDS));
+    Assertions.assertInstanceOf(CancellationException.class, failed.getCause());
+    assertEquals(4096, columns.get());
+    assertFalse(Files.exists(dir.resolve("0/0.rwt")));
+  }
+
+  @Test
+  void cancellingARequestLetsAnOverlappingRequestFinish(@TempDir Path dir) throws Exception {
+    var firstBand = new CompletableFuture<Void>();
+    var finish = new CountDownLatch(1);
+    var calls = new AtomicInteger();
+    var cancelledProgress = new AtomicLong();
+    var completeProgress = new AtomicLong();
+    PredictionStore.Generator generator = (x, z, rows) -> {
+      if (calls.incrementAndGet() == 1) {
+        rows.accept(16);
+        firstBand.complete(null);
+        try {
+          finish.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+        }
+        rows.accept(32);
+      }
+      var tile = new PredictedTile();
+      tile.set(0, 0, 81, 0);
+      return tile;
+    };
+    try (var store = new PredictionStore(dir, "overlapping-cancellation", 1, generator, 2)) {
+      var cancelled = store.prepare(0, 0, 255, 255, cancelledProgress::addAndGet);
+      firstBand.get(5, TimeUnit.SECONDS);
+      var remaining = store.prepare(0, 0, 255, 255, completeProgress::addAndGet);
+      assertTrue(cancelled.cancel(true));
+      remaining.get(5, TimeUnit.SECONDS);
+      assertEquals(4096, cancelledProgress.get());
+      assertEquals(65536, completeProgress.get());
+      assertEquals(2, calls.get());
+      assertEquals(81, store.readExisting(0, 0).ground(0, 0));
+    } finally {
+      finish.countDown();
+    }
+  }
+
+  @Test
+  void seedSamplingBackendPreservesLegacySettingsAndPersistsItsOwnChoice() {
+    var gson = new Gson();
+    var legacy = gson.fromJson("""
+        {"performance":{"openclDevicePreference":"CPU"}}
+        """, ModConfig.class);
+    legacy.sanitize();
+    var experimental = legacy.experimental();
+    var performance = legacy.performance();
+    assertEquals(SeedSamplingBackend.CPU, experimental.seedSamplingBackend(performance));
+
+    performance.setOpenclDevicePreference("AUTO");
+    assertEquals(SeedSamplingBackend.OPENCL, experimental.seedSamplingBackend(performance));
+    performance.setOpenclAccurateSamplingEnabled(false);
+    assertEquals(SeedSamplingBackend.CPU, experimental.seedSamplingBackend(performance));
+
+    experimental.setSeedSamplingBackend(SeedSamplingBackend.OPENCL);
+    var loaded = gson.fromJson(gson.toJson(legacy), ModConfig.class);
+    loaded.sanitize();
+    assertFalse(loaded.performance().openclAccurateSamplingEnabled());
+    assertEquals(SeedSamplingBackend.OPENCL,
+        loaded.experimental().seedSamplingBackend(loaded.performance()));
   }
 
   @Test
@@ -371,7 +717,7 @@ class SeedTerrainTest {
     Path broken = dir.resolve("-1/-1.rwt");
     Files.createDirectories(broken.getParent());
     Files.write(broken, new byte[] {1, 2, 3});
-    try (var store = new PredictionStore(dir, "atlas", 1, (x, z) -> {
+    try (var store = new PredictionStore(dir, "atlas", 1, (x, z, rows) -> {
       throw new AssertionError("Map reads cannot run the predictor");
     }, 1)) {
       assertNull(store.readExisting(-1, -1));
@@ -383,24 +729,19 @@ class SeedTerrainTest {
   @Test
   @EnabledIfEnvironmentVariable(named = "ROADWEAVER_SEED_BENCHMARK", matches = "true")
   void fixedSeedFullArea(@TempDir Path dir) throws Exception {
-    var settings = registries.lookupOrThrow(Registries.NOISE_SETTINGS)
-        .getOrThrow(NoiseGeneratorSettings.OVERWORLD);
-    var source = MultiNoiseBiomeSource.createFromPreset(registries.lookupOrThrow(
-        Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST)
-        .getOrThrow(MultiNoiseBiomeSourceParameterLists.OVERWORLD));
-    var generator = new NoiseBasedChunkGenerator(source, settings);
-    var noise = settings.value().noiseSettings();
-    var random =
-        RandomState.create(registries.lookupOrThrow(Registries.NOISE), 42, settings.value());
-    var height = LevelHeightAccessor.create(noise.minY(), noise.height());
-    var predictor = new SeedTerrainPredictor(generator, random, height);
+    var world = vanillaWorld();
+    var generator = world.generator();
+    var random = world.random();
+    var height = world.height();
+    var predictor = world.predictor();
     Assertions.assertNotNull(
-        SurfaceDensity.compile(settings.value().noiseRouter().finalDensity(), random));
+        SurfaceDensity.compile(generator.generatorSettings().value().noiseRouter().finalDensity(),
+            random));
     int workers = Math.clamp(Runtime.getRuntime().availableProcessors() / 2, 1, 8);
     AtomicInteger generated = new AtomicInteger();
-    PredictionStore.Generator gen = (x, z) -> {
+    PredictionStore.Generator gen = (x, z, rows) -> {
       generated.incrementAndGet();
-      return predictor.predict(x, z);
+      return predictor.predict(x, z, rows);
     };
     long before = System.nanoTime();
     AtomicLong columns = new AtomicLong();
@@ -477,3 +818,4 @@ class SeedTerrainTest {
     }
   }
 }
+

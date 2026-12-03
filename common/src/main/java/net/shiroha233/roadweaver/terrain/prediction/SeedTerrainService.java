@@ -11,7 +11,11 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
+import net.shiroha233.roadweaver.config.ConfigService;
+import net.shiroha233.roadweaver.config.ModConfig;
+import net.shiroha233.roadweaver.config.sub.ExperimentalRoadConfig.SeedSamplingBackend;
 import net.shiroha233.roadweaver.persistence.WorldgenFingerprint;
+import net.shiroha233.roadweaver.terrain.opencl.OpenCLRuntime;
 import net.shiroha233.roadweaver.util.FileStoragePathResolver;
 
 /** 主世界的逐柱种子预测服务，按世界生命周期隔离缓存和工作线程。 */
@@ -27,14 +31,32 @@ public final class SeedTerrainService {
         || !(level.getChunkSource().getGenerator() instanceof NoiseBasedChunkGenerator noise)) {
       throw new IllegalArgumentException("Seed prediction requires a noise-based Overworld");
     }
+    var performance = ConfigService.get().performance();
     predictor = new SeedTerrainPredictor(
-        noise, level.getChunkSource().getGeneratorState().randomState(), level);
+        noise, level.getChunkSource().getGeneratorState().randomState(), level,
+        () -> usesGpu(ConfigService.get()));
     fingerprint = fingerprintFor(level);
     Path directory = FileStoragePathResolver.categoryRoot(level, "seed_terrain")
         .resolve(fingerprint.namespace());
-    int workers = Math.clamp(Runtime.getRuntime().availableProcessors() / 2, 1, 8);
+    int processors = Runtime.getRuntime().availableProcessors();
+    int workers = predictor.usesBoundedSampling()
+        ? Math.min(performance.initialGenerationThreads(), processors)
+        : Math.clamp(processors / 2, 1, 8);
     store = new PredictionStore(directory, fingerprint.namespace(), predictor.palette.size(),
         predictor::predict, workers);
+  }
+
+  /** 在已启用种子预测的客户端或服务端提前识别 OpenCL 设备。 */
+  public static void prewarmConfiguredGpu() {
+    var config = ConfigService.get();
+    if (config.experimental().enabled() && usesGpu(config)) {
+      OpenCLRuntime.prewarmAccurateGpu();
+    }
+  }
+
+  private static boolean usesGpu(ModConfig config) {
+    return config.experimental().seedSamplingBackend(config.performance())
+        == SeedSamplingBackend.OPENCL;
   }
 
   public static synchronized SeedTerrainService forLevel(ServerLevel level) {
@@ -48,19 +70,34 @@ public final class SeedTerrainService {
   public static synchronized void clear(ServerLevel level) {
     var service = LEVELS.remove(level);
     if (service != null) {
-      service.store.close();
+      service.close();
     }
     FINGERPRINTS.remove(level);
   }
 
   public static synchronized void clearAll() {
-    LEVELS.values().forEach(service -> service.store.close());
+    LEVELS.values().forEach(SeedTerrainService::close);
     LEVELS.clear();
     FINGERPRINTS.clear();
   }
 
   public WorldgenFingerprint fingerprint() {
     return fingerprint;
+  }
+
+  /** 返回当前种子采样使用的 OpenCL 设备，CPU 采样返回空字符串。 */
+  public String deviceName() {
+    return predictor.deviceName();
+  }
+
+  /** 返回世界当前配置是否选用 OpenCL 种子采样。 */
+  public boolean requestsOpenCl() {
+    return usesGpu(ConfigService.get());
+  }
+
+  private void close() {
+    store.close();
+    predictor.close();
   }
 
   public CompletableFuture<Void> prepare(int minX, int minZ, int maxX, int maxZ,
@@ -127,3 +164,4 @@ public final class SeedTerrainService {
 
   public record Column(int ground, int surface, boolean wet, Holder<Biome> biome) {}
 }
+

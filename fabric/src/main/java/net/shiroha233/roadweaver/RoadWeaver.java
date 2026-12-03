@@ -10,6 +10,7 @@ import net.shiroha233.roadweaver.persistence.fabric.WorldDataAttachment;
 import net.shiroha233.roadweaver.persistence.files.FileBackedAccurateSampleStore;
 import net.shiroha233.roadweaver.planning.fabric.ServerPlanningHooks;
 import net.shiroha233.roadweaver.terrain.accurate.AccurateSampleStoreProviders;
+import net.shiroha233.roadweaver.terrain.prediction.SeedTerrainService;
 import net.shiroha233.roadweaver.worldgen.road.fabric.RoadFeatureRegistry;
 import net.shiroha233.roadweaver.worldgen.structure.fabric.StructureRegistry;
 import org.slf4j.Logger;
@@ -29,6 +30,7 @@ public class RoadWeaver implements ModInitializer {
         WorldDataAttachment.registerWorldDataAttachment();
 
         ConfigService.load();
+        SeedTerrainService.prewarmConfiguredGpu();
         AccurateSampleStoreProviders.install(level -> FileBackedAccurateSampleStore.create(level));
 
         StructureRegistry.register();
@@ -45,3 +47,4 @@ public class RoadWeaver implements ModInitializer {
         ServerPlanningHooks.register();
     }
 }
+

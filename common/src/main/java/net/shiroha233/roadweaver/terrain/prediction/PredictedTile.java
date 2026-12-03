@@ -1,11 +1,11 @@
 package net.shiroha233.roadweaver.terrain.prediction;
 
 import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.zip.GZIPInputStream;
@@ -17,6 +17,7 @@ final class PredictedTile {
   static final int SIZE = 256;
   static final int COLUMNS = SIZE * SIZE;
   private static final int MAGIC = 0x52575031;
+  private static final int BUFFER_SIZE = 8192;
   private final short[] ground = new short[COLUMNS];
   private final char[] biomes = new char[COLUMNS];
 
@@ -42,18 +43,17 @@ final class PredictedTile {
   }
 
   void save(Path path, String fingerprint, int tx, int tz) throws IOException {
-    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-    try (var out = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(bytes)))) {
+    var bytes = new ByteArrayOutputStream();
+    var payload = ByteBuffer.allocate(COLUMNS * Short.BYTES);
+    try (var out = new DataOutputStream(new GZIPOutputStream(bytes, BUFFER_SIZE))) {
       out.writeInt(MAGIC);
       out.writeUTF(fingerprint);
       out.writeInt(tx);
       out.writeInt(tz);
-      for (short height : ground) {
-        out.writeShort(height);
-      }
-      for (char biome : biomes) {
-        out.writeChar(biome);
-      }
+      payload.asShortBuffer().put(ground);
+      out.write(payload.array());
+      payload.asCharBuffer().put(biomes);
+      out.write(payload.array());
     }
     FileStorageIO.writeBytesAtomic(path, bytes.toByteArray());
   }
@@ -61,18 +61,20 @@ final class PredictedTile {
   static PredictedTile load(Path path, String fingerprint, int tx, int tz, int biomeCount)
       throws IOException {
     try (var file = Files.newInputStream(path);
-         var in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(file)))) {
+         var in = new DataInputStream(new BufferedInputStream(
+             new GZIPInputStream(file, BUFFER_SIZE), BUFFER_SIZE))) {
       if (in.readInt() != MAGIC || !in.readUTF().equals(fingerprint)
           || in.readInt() != tx || in.readInt() != tz) {
         throw new IOException("Prediction tile belongs to a different region or generator");
       }
       PredictedTile tile = new PredictedTile();
-      for (int i = 0; i < COLUMNS; i++) {
-        tile.ground[i] = in.readShort();
-      }
-      for (int i = 0; i < COLUMNS; i++) {
-        tile.biomes[i] = in.readChar();
-        if (tile.biomes[i] >= biomeCount) {
+      var payload = ByteBuffer.allocate(COLUMNS * Short.BYTES);
+      in.readFully(payload.array());
+      payload.asShortBuffer().get(tile.ground);
+      in.readFully(payload.array());
+      payload.asCharBuffer().get(tile.biomes);
+      for (char biome : tile.biomes) {
+        if (biome >= biomeCount) {
           throw new IOException("Unknown biome index");
         }
       }
@@ -83,3 +85,4 @@ final class PredictedTile {
     }
   }
 }
+

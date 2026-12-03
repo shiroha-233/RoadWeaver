@@ -1,6 +1,5 @@
 package net.shiroha233.roadweaver.terrain.opencl;
 
-import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -83,15 +82,14 @@ public final class OpenCLRuntime implements AutoCloseable {
     }
   }
 
-  private static OpenCLRuntime open(RuntimeKey key) throws IOException {
-    OpenCLBridge.Session session =
-        OpenCLBridge.open(
-            new OpenCLBridge.OpenRequest(
-                key.preference(),
-                key.gpuOnly(),
-                key.requireFp64(),
-                "__kernel void roadweaver_probe() {}",
-                List.of("roadweaver_probe")));
+  /** 在加载阶段识别支持精确采样的 GPU。 */
+  public static void prewarmAccurateGpu() {
+    Thread.ofPlatform().daemon().name("RoadWeaver OpenCL detection")
+        .start(OpenCLRuntime::tryCreateAccurateGpu);
+  }
+
+  private static OpenCLRuntime open(RuntimeKey key) {
+    var session = OpenCLBridge.openContext(key.preference(), key.gpuOnly(), key.requireFp64());
     return session == null ? null : new OpenCLRuntime(key, session);
   }
 
@@ -143,6 +141,10 @@ public final class OpenCLRuntime implements AutoCloseable {
 
   public OpenCLBridge.DeviceInfo deviceInfo() {
     return session.deviceInfo();
+  }
+
+  boolean hasCachedProgram(String source) {
+    return session.hasCachedProgram(source);
   }
 
   public Object operationLock() {
@@ -272,3 +274,4 @@ public final class OpenCLRuntime implements AutoCloseable {
   private record RuntimeKey(
       OpenCLDevicePreference preference, boolean gpuOnly, boolean requireFp64) {}
 }
+

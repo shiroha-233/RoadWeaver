@@ -11,6 +11,7 @@ import net.shiroha233.roadweaver.config.ModConfig;
 import net.shiroha233.roadweaver.config.PresetService;
 import net.shiroha233.roadweaver.config.sub.BridgeConfig;
 import net.shiroha233.roadweaver.config.sub.ClientConfig;
+import net.shiroha233.roadweaver.config.sub.ExperimentalRoadConfig.SeedSamplingBackend;
 import net.shiroha233.roadweaver.config.sub.PathfindingCostConfig;
 import net.shiroha233.roadweaver.config.sub.PerformanceConfig;
 import net.shiroha233.roadweaver.config.sub.PlanningConfig;
@@ -107,20 +108,35 @@ public class ConfigScreenFactoryImpl {
         addPlanningEntries(category, eb, conf.planning(), defaultConf.planning());
     }
 
-    private static void buildPredictionCategory(ConfigBuilder builder, ConfigEntryBuilder eb,
-                                                ModConfig conf, ModConfig defaults) {
-        var category = builder.getOrCreateCategory(
-                Component.translatable("config.roadweaver.category.seed_prediction"));
-        var cfg = conf.experimental();
-        var def = defaults.experimental();
-        category.addEntry(eb.startBooleanToggle(
-                        Component.translatable("config.roadweaver.seed_prediction.enabled"), cfg.enabled())
-                .setDefaultValue(def.enabled())
-                .setTooltip(Component.translatable("config.roadweaver.seed_prediction.enabled.tooltip"))
-                .setSaveConsumer(cfg::setEnabled).build());
-        addPlanningEntries(category, eb, cfg.planning(), def.planning());
-        addPathfindingEntries(category, eb, cfg.pathfinding(), def.pathfinding(), true);
-    }
+  private static void buildPredictionCategory(ConfigBuilder builder, ConfigEntryBuilder eb,
+      ModConfig conf, ModConfig defaults) {
+    var category = builder.getOrCreateCategory(
+        Component.translatable("config.roadweaver.category.seed_prediction"));
+    var cfg = conf.experimental();
+    var def = defaults.experimental();
+    String enabledKey = "config.roadweaver.seed_prediction.enabled";
+    category.addEntry(eb.startBooleanToggle(Component.translatable(enabledKey), cfg.enabled())
+        .setDefaultValue(def.enabled())
+        .setTooltip(Component.translatable(enabledKey + ".tooltip"))
+        .setSaveConsumer(cfg::setEnabled)
+        .build());
+    String backendKey = "config.roadweaver.seed_prediction.sampling_backend";
+    var selectedBackend = cfg.seedSamplingBackend(conf.performance());
+    category.addEntry(eb.startEnumSelector(Component.translatable(backendKey),
+            SeedSamplingBackend.class, selectedBackend)
+        .setDefaultValue(def.seedSamplingBackend(defaults.performance()))
+        .setTooltip(Component.translatable(backendKey + ".tooltip"))
+        .setEnumNameProvider(backend ->
+            Component.literal(backend == SeedSamplingBackend.OPENCL ? "OpenCL" : "CPU"))
+        .setSaveConsumer(value -> {
+          if (value != selectedBackend) {
+            cfg.setSeedSamplingBackend(value);
+          }
+        })
+        .build());
+    addPlanningEntries(category, eb, cfg.planning(), def.planning());
+    addPathfindingEntries(category, eb, cfg.pathfinding(), def.pathfinding(), true);
+  }
 
     private static void addPlanningEntries(ConfigCategory category, ConfigEntryBuilder eb,
                                            PlanningConfig cfg, PlanningConfig def) {
@@ -735,3 +751,4 @@ public class ConfigScreenFactoryImpl {
                 .build());
     }
 }
+

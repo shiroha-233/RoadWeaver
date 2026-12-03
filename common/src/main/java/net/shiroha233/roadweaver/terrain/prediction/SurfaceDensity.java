@@ -1,6 +1,7 @@
 package net.shiroha233.roadweaver.terrain.prediction;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import net.minecraft.util.Interval;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
@@ -9,9 +10,12 @@ import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
 import net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule;
 import net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.InterpolatedFunction;
+import net.minecraft.world.level.levelgen.synth.BlendedNoise;
+import net.shiroha233.roadweaver.terrain.opencl.SeedGridGpu;
 
 /** 取出控制地表符号的插值格，分别编译去洞穴的搜索密度和含洞穴的角点密度。 */
 record SurfaceDensity(int width, int height, float solidAbove,
+                      DensityFunction envelopeFunction, DensityFunction detailedFunction,
                       DensitySampler envelope, DensitySampler detailed) {
   private static final DensityFunction CAVE = DensityFunctions.constant(64);
   private static final DfRewriteRule STRIP_CAVES = new DfRewriteRule() {
@@ -63,11 +67,62 @@ record SurfaceDensity(int width, int height, float solidAbove,
       if (outputRange(finalDensity, grid, -Float.MAX_VALUE, threshold).max() <= 0
           && outputRange(finalDensity, grid, Math.nextUp(threshold), Float.MAX_VALUE).min() > 0) {
         var input = grid.input();
+        var envelope = STRIP_CAVES.rewrite(input);
         return new SurfaceDensity(grid.cellSizeXz(), grid.cellSizeY(), threshold,
-            random.getSampler(STRIP_CAVES.rewrite(input)), random.getSampler(input));
+            envelope, input, random.getSampler(envelope), random.getSampler(input));
       }
     }
     return null;
+  }
+
+  Gpu openGpu(RandomState random) {
+    var seen = new IdentityHashMap<DensityFunction, Boolean>();
+    var blends = new ArrayList<BlendedNoise>(1);
+    new DfRewriteRule() {
+      @Override
+      public DensityFunction rewrite(DensityFunction node) {
+        if (seen.put(node, true) == null) {
+          if (node instanceof BlendedNoise blend) {
+            blends.add(blend);
+          } else {
+            node.rewriteChildren(this);
+          }
+        }
+        return node;
+      }
+    }.rewrite(envelopeFunction);
+    if (blends.size() != 1) {
+      return null;
+    }
+    var blend = blends.getFirst();
+    var replacement = new GpuBlendedNoise(blend);
+    var rewritten = new IdentityHashMap<DensityFunction, DensityFunction>();
+    var rule = new DfRewriteRule() {
+      @Override
+      public DensityFunction rewrite(DensityFunction node) {
+        if (node == blend) {
+          return replacement;
+        }
+        var result = rewritten.get(node);
+        if (result == null) {
+          result = node.rewriteChildren(this);
+          rewritten.put(node, result);
+        }
+        return result;
+      }
+    };
+    var gpuEnvelope = random.getSampler(rule.rewrite(envelopeFunction));
+    var gpuDetailed = random.getSampler(rule.rewrite(detailedFunction));
+    var noise = SeedGridGpu.open(random, blend, false);
+    return noise == null ? null : new Gpu(noise, gpuEnvelope, gpuDetailed);
+  }
+
+  record Gpu(SeedGridGpu noise, DensitySampler envelope, DensitySampler detailed)
+      implements AutoCloseable {
+    @Override
+    public void close() {
+      noise.close();
+    }
   }
 
   // Substitute a probe for the grid throughout the final function. Its declared range covers
@@ -103,3 +158,4 @@ record SurfaceDensity(int width, int height, float solidAbove,
         .filter(key -> key.identifier().getPath().contains("caves/")).isPresent();
   }
 }
+

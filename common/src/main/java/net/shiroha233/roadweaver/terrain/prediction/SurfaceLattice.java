@@ -1,8 +1,12 @@
 package net.shiroha233.roadweaver.terrain.prediction;
 
 import java.util.Arrays;
+import java.util.function.IntConsumer;
 import net.minecraft.util.Mth;
+import net.minecraft.util.context.ContextMap;
+import net.minecraft.world.level.levelgen.densityfunction.DensityBufferPool;
 import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 
 /** 按世界格点估算地表，再在相邻地表跨越的格层之间还原每根方块柱。 */
@@ -28,8 +32,8 @@ final class SurfaceLattice {
   private final int[] estimates;
   private final float[][] levels;
 
-  SurfaceLattice(SurfaceDensity density, SamplerContext context, int minY, int maxY,
-      int sea, int originX, int originZ) {
+  SurfaceLattice(SurfaceDensity density, SamplerContext context, DensityBufferPool pool,
+      int minY, int maxY, int sea, int originX, int originZ, SurfaceDensity.Gpu gpu) {
     this.originX = originX;
     this.originZ = originZ;
     this.minY = minY;
@@ -46,13 +50,16 @@ final class SurfaceLattice {
     firstZ = Math.floorDiv(originZ, cellWidth);
     width = Math.floorDiv(originX + PredictedTile.SIZE - 1, cellWidth) - firstX + 2;
     depth = Math.floorDiv(originZ + PredictedTile.SIZE - 1, cellWidth) - firstZ + 2;
-    envelope = density.envelope().bind(context);
-    detailed = density.detailed().bind(context);
+    var gpuContext = gpu == null ? null : gpuContext(gpu, pool);
+    envelope = gpuContext == null ? density.envelope().bind(context)
+        : gpu.envelope().bind(gpuContext);
+    detailed = gpuContext == null ? density.detailed().bind(context)
+        : gpu.detailed().bind(gpuContext);
     estimates = new int[width * depth];
     levels = new float[highestLevel - lowestLevel + 1][];
   }
 
-  void fill(int[] heights) {
+  void fill(int[] heights, IntConsumer completedRows) {
     estimateCorners();
     Arrays.fill(heights, Integer.MIN_VALUE);
     for (int cz = 0; cz < depth - 1; cz++) {
@@ -60,11 +67,34 @@ final class SurfaceLattice {
       for (int cx = 0; cx < width - 1; cx++) {
         fillCell(cx, cz, heights);
       }
+      completedRows.accept(Math.clamp(
+          (firstZ + cz + 1) * cellWidth - originZ, 0, PredictedTile.SIZE));
     }
   }
 
+  private SamplerContext gpuContext(SurfaceDensity.Gpu gpu, DensityBufferPool pool) {
+    int seaLevel = Math.clamp(Math.floorDiv(sea, cellHeight), lowestLevel, highestLevel);
+    int bottom = Math.max(lowestLevel, seaLevel - 2);
+    int top = Math.min(highestLevel, seaLevel + 3);
+    int anchor = Math.floorDiv(firstX, searchSpan()) * searchSpan();
+    var grid = new DensityVolume(firstX + width - anchor, top - bottom + 1, depth,
+        anchor * cellWidth, bottom * cellHeight, firstZ * cellWidth,
+        cellWidth, cellHeight, cellWidth);
+    var samples = gpu.noise().sampleReady(grid);
+    if (samples == null) {
+      return null;
+    }
+    var lookup = new GpuBlendedNoise.Lookup(grid, samples, gpu.noise().cpu());
+    return SamplerContext.builder().enableCaches().useBufferArena(pool)
+        .setUserFields(ContextMap.builder().set(GpuBlendedNoise.SAMPLES, lookup).build()).build();
+  }
+
+  private int searchSpan() {
+    return Integer.highestOneBit(Math.max(1, PredictedTile.SIZE / cellWidth));
+  }
+
   private void estimateCorners() {
-    int span = Integer.highestOneBit(Math.max(1, PredictedTile.SIZE / cellWidth));
+    int span = searchSpan();
     int anchor = Math.floorDiv(firstX, span) * span;
     for (int row = 0; row < depth; row++) {
       SeedTerrainPredictor.checkInterrupted();
@@ -210,3 +240,4 @@ final class SurfaceLattice {
   }
 
 }
+

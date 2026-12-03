@@ -2,9 +2,11 @@ package net.shiroha233.roadweaver.terrain.opencl;
 
 import java.nio.ByteBuffer;
 import java.nio.DoubleBuffer;
+import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -27,18 +29,31 @@ public final class OpenCLBridge {
   private static final Logger LOGGER = LoggerFactory.getLogger("roadweaver");
   private static final int CL_DEVICE_DOUBLE_FP_CONFIG = 0x1032;
   private static final Object INIT_LOCK = new Object();
-  private static boolean initialized;
+  private static volatile boolean initialized;
 
   private OpenCLBridge() {}
 
   public static Session open(OpenRequest request) {
+    return open(request.preference(), request.gpuOnly(), request.requireFp64(), request, true);
+  }
+
+  static Session openCached(OpenRequest request) {
+    return open(request.preference(), request.gpuOnly(), request.requireFp64(), request, false);
+  }
+
+  static Session openContext(OpenCLDevicePreference preference, boolean gpuOnly,
+      boolean requireFp64) {
+    return open(preference, gpuOnly, requireFp64, null, false);
+  }
+
+  private static Session open(OpenCLDevicePreference preference, boolean gpuOnly,
+      boolean requireFp64, OpenRequest request, boolean compileSource) {
     ensureInitialized();
-    DeviceSelection selection =
-        selectDevice(request.preference(), request.gpuOnly(), request.requireFp64());
+    DeviceSelection selection = selectDevice(preference, gpuOnly, requireFp64);
     if (selection == null) {
       return null;
     }
-    return createSession(request, selection);
+    return createSession(request, selection, compileSource);
   }
 
   private static void ensureInitialized() {
@@ -61,7 +76,8 @@ public final class OpenCLBridge {
     }
   }
 
-  private static Session createSession(OpenRequest request, DeviceSelection selection) {
+  private static Session createSession(OpenRequest request, DeviceSelection selection,
+      boolean compileSource) {
     long context = 0L;
     long queue = 0L;
     long program = 0L;
@@ -75,19 +91,25 @@ public final class OpenCLBridge {
 
       context = CL10.clCreateContext(properties, devices, null, 0L, error);
       check(error.get(0), "clCreateContext");
-      queue =
-          CL10.clCreateCommandQueue(
-              context, selection.device(), CL10.CL_QUEUE_PROFILING_ENABLE, error);
-      check(error.get(0), "clCreateCommandQueue");
-      program = createProgram(context, selection.device(), request);
-      for (String kernelName : request.kernelNames()) {
-        long kernel = CL10.clCreateKernel(program, kernelName, error);
-        check(error.get(0), "clCreateKernel(" + kernelName + ")");
-        kernels.put(kernelName, kernel);
+      if (request != null) {
+        program = createProgram(context, selection.device(), request, compileSource);
+        if (program == 0L) {
+          release(context, CL10::clReleaseContext);
+          return null;
+        }
+        for (String kernelName : request.kernelNames()) {
+          long kernel = CL10.clCreateKernel(program, kernelName, error);
+          check(error.get(0), "clCreateKernel(" + kernelName + ")");
+          kernels.put(kernelName, kernel);
+        }
       }
+      queue = CL10.clCreateCommandQueue(
+          context, selection.device(), CL10.CL_QUEUE_PROFILING_ENABLE, error);
+      check(error.get(0), "clCreateCommandQueue");
 
       DeviceInfo info = deviceInfo(selection.device(), selection.type());
-      return new Session(context, queue, program, kernels, info);
+      return new Session(context, queue, program, kernels, info,
+          deviceFingerprint(selection.device()));
     } catch (Throwable failure) {
       releaseAll(kernels.values(), CL10::clReleaseKernel);
       release(program, CL10::clReleaseProgram);
@@ -97,7 +119,8 @@ public final class OpenCLBridge {
     }
   }
 
-  private static long createProgram(long context, long device, OpenRequest request) {
+  private static long createProgram(long context, long device, OpenRequest request,
+      boolean compileSource) {
     long started = System.nanoTime();
     Path cachePath = null;
     if (request.source().length() > 1024) {
@@ -120,6 +143,9 @@ public final class OpenCLBridge {
         LOGGER.debug("OpenCL 程序二进制缓存不可用: {}", failure.getMessage());
         cachePath = null;
       }
+    }
+    if (!compileSource) {
+      return 0L;
     }
     long program = 0L;
     try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -405,20 +431,31 @@ public final class OpenCLBridge {
     private final long program;
     private final Map<String, Long> kernels;
     private final DeviceInfo deviceInfo;
+    private final String binaryCacheIdentity;
     private final Set<DeviceBuffer> buffers = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean closed = new AtomicBoolean();
 
     private Session(
-        long context, long queue, long program, Map<String, Long> kernels, DeviceInfo deviceInfo) {
+        long context, long queue, long program, Map<String, Long> kernels, DeviceInfo deviceInfo,
+        String binaryCacheIdentity) {
       this.context = context;
       this.queue = queue;
       this.program = program;
       this.kernels = Map.copyOf(kernels);
       this.deviceInfo = deviceInfo;
+      this.binaryCacheIdentity = binaryCacheIdentity;
     }
 
     public DeviceInfo deviceInfo() {
       return deviceInfo;
+    }
+
+    boolean hasCachedProgram(String source) {
+      try {
+        return Files.isRegularFile(OpenCLProgramBinaryCache.pathFor(source, binaryCacheIdentity));
+      } catch (RuntimeException unavailable) {
+        return false;
+      }
     }
 
     public DeviceBuffer allocate(BufferAccess access, long bytes) {
@@ -521,6 +558,20 @@ public final class OpenCLBridge {
             CL10.clEnqueueReadBuffer(queue, buffer.handle, true, 0L, host, null, null),
             "clEnqueueReadBuffer(int)");
         int[] result = new int[count];
+        host.get(result);
+        return result;
+      } finally {
+        MemoryUtil.memFree(host);
+      }
+    }
+
+    float[] readFloats(DeviceBuffer buffer, int count) {
+      ensureOpen();
+      FloatBuffer host = MemoryUtil.memAllocFloat(count);
+      try {
+        check(CL10.clEnqueueReadBuffer(queue, buffer.handle, true, 0L, host, null, null),
+            "clEnqueueReadBuffer(float)");
+        float[] result = new float[count];
         host.get(result);
         return result;
       } finally {
@@ -632,3 +683,4 @@ public final class OpenCLBridge {
     int query(PointerBuffer size, ByteBuffer value);
   }
 }
+

@@ -1,0 +1,212 @@
+package net.shiroha233.roadweaver.terrain.opencl;
+
+import java.util.concurrent.CancellationException;
+import net.minecraft.SharedConstants;
+import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
+import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
+import net.minecraft.world.level.levelgen.densityfunction.op.InterpolatedFunction;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+/** 按插值格批量计算密度，并用原版采样器校验驱动的浮点结果。 */
+public final class SeedGridGpu implements AutoCloseable {
+  private static final Logger LOGGER = LoggerFactory.getLogger("roadweaver");
+  private static final int CHECK_COUNT = 64;
+  private final OpenCLRuntime runtime;
+  private final OpenCLDensitySampler program;
+  private final DensitySampler cpu;
+  private final float negativeTolerance;
+  private final boolean hasFloors;
+  private boolean compilationStarted;
+  private volatile boolean disabled;
+  private volatile boolean warming;
+  private volatile boolean sampled;
+
+  private SeedGridGpu(OpenCLRuntime runtime, DensityGraphCompiler.SeedGrid grid, DensitySampler cpu) {
+    this.runtime = runtime;
+    program = new OpenCLDensitySampler(grid);
+    negativeTolerance = grid.negativeTolerance();
+    hasFloors = grid.hasFloors();
+    this.cpu = cpu;
+  }
+
+  /** 为指定世界的密度图创建 OpenCL 采样器。 */
+  public static SeedGridGpu open(RandomState state, DensityFunction noise, boolean partitioned) {
+    return open(state, noise, partitioned, null, null);
+  }
+
+  public static SeedGridGpu open(RandomState state, DensityFunction noise,
+      DensityFunction floorDensity, InterpolatedFunction shared) {
+    return open(state, noise, true, floorDensity, shared);
+  }
+
+  private static SeedGridGpu open(RandomState state, DensityFunction noise, boolean partitioned,
+      DensityFunction floorDensity, InterpolatedFunction shared) {
+    if (SharedConstants.DEBUG_ENABLE_FARLANDS) {
+      return null;
+    }
+    var runtime = OpenCLRuntime.tryCreateAccurateGpu();
+    if (runtime == null) {
+      return null;
+    }
+    try {
+      var grid = compile(state, noise, partitioned, floorDensity, shared);
+      var sampler = new SeedGridGpu(runtime, grid, state.getSampler(noise));
+      if (!runtime.hasCachedProgram(grid.source())) {
+        sampler.startCompilation();
+      }
+      return sampler;
+    } catch (RuntimeException | LinkageError failure) {
+      LOGGER.info("种子密度使用 CPU：{}", failure.getMessage());
+      return null;
+    }
+  }
+
+  private static DensityGraphCompiler.SeedGrid compile(RandomState state, DensityFunction noise,
+      boolean partitioned, DensityFunction floorDensity, InterpolatedFunction shared) {
+    if (floorDensity != null) {
+      try {
+        return new DensityGraphCompiler(state).compileSeedFloors(noise, floorDensity, shared);
+      } catch (UnsupportedOperationException unsupported) {
+        LOGGER.debug("GPU 仅计算种子密度角点：{}", unsupported.getMessage());
+      }
+    }
+    return new DensityGraphCompiler(state).compileSeedGrid(noise, partitioned);
+  }
+
+  public float[] sample(DensityVolume grid) {
+    return sample(grid, null);
+  }
+
+  public float[] sample(DensityVolume grid, DensityVolume tile) {
+    if (disabled || warming) {
+      return null;
+    }
+    try {
+      var values = program.sampleGrid(runtime, grid, hasFloors ? tile : null);
+      if (values == null) {
+        startCompilation();
+        return null;
+      }
+      if (!disabled && matchesCpu(grid, values)) {
+        sampled = true;
+        return values;
+      }
+      disable("GPU 与原版密度的浮点结果不一致");
+    } catch (CancellationException cancelled) {
+      throw cancelled;
+    } catch (RuntimeException | LinkageError failure) {
+      if (Thread.currentThread().isInterrupted()) {
+        throw new CancellationException("Seed noise sampling interrupted");
+      }
+      disable(failure.getMessage());
+    }
+    return null;
+  }
+
+  /** 等待首次程序编译，随后对整批格点采样。 */
+  public float[] sampleReady(DensityVolume grid) {
+    return sampleReady(grid, null);
+  }
+
+  /** 等待首次程序编译，有地面判定内核时同时处理瓦片。 */
+  public float[] sampleReady(DensityVolume grid, DensityVolume tile) {
+    var values = sample(grid, tile);
+    if (values != null || disabled) {
+      return values;
+    }
+    awaitCompilation();
+    return sample(grid, tile);
+  }
+
+  private synchronized void awaitCompilation() {
+    while (warming && !disabled) {
+      try {
+        wait();
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new CancellationException("Seed OpenCL compilation wait interrupted");
+      }
+    }
+  }
+
+  private synchronized void startCompilation() {
+    if (disabled || compilationStarted) {
+      return;
+    }
+    compilationStarted = true;
+    warming = true;
+    Thread.ofPlatform().daemon().name("RoadWeaver seed OpenCL").start(() -> {
+      try {
+        if (!disabled) {
+          program.prepareGrid(runtime);
+        }
+      } catch (RuntimeException | LinkageError failure) {
+        disable(failure.getMessage());
+      } finally {
+        finishCompilation();
+      }
+    });
+  }
+
+  private synchronized void finishCompilation() {
+    warming = false;
+    notifyAll();
+    if (disabled) {
+      program.close();
+    }
+  }
+
+  private boolean matchesCpu(DensityVolume grid, float[] values) {
+    var context = SamplerContext.builder().enableCaches().build();
+    boolean partitioned = Float.isFinite(negativeTolerance);
+    int plane = grid.sizeX() * grid.sizeZ();
+    int checks = Math.min(grid.size(), CHECK_COUNT);
+    for (int i = 0; i < checks; i++) {
+      int position = (int) ((long) (grid.size() - 1) * i / Math.max(1, checks - 1));
+      int column = partitioned ? position % plane : position / grid.sizeY();
+      int layer = partitioned ? position / plane : position % grid.sizeY();
+      float expected = cpu.sampleValue(context, grid.blockX(column % grid.sizeX()),
+          grid.blockY(layer), grid.blockZ(column / grid.sizeX()));
+      float actual = values[position];
+      if (!Float.isFinite(expected) || (actual == Float.NEGATIVE_INFINITY && partitioned
+          ? expected >= negativeTolerance
+          : Float.floatToRawIntBits(expected) != Float.floatToRawIntBits(actual))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private synchronized void disable(String reason) {
+    if (!disabled) {
+      LOGGER.warn("种子密度回退到 CPU：{}", reason);
+      close();
+    }
+  }
+
+  public float negativeTolerance() {
+    return negativeTolerance;
+  }
+
+  public DensitySampler cpu() {
+    return cpu;
+  }
+
+  public String deviceName() {
+    return sampled && !disabled ? runtime.deviceName() : "";
+  }
+
+  @Override
+  public synchronized void close() {
+    disabled = true;
+    notifyAll();
+    if (!warming) {
+      program.close();
+    }
+  }
+}
+

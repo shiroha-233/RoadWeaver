@@ -1,6 +1,7 @@
 package net.shiroha233.roadweaver.terrain.opencl;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -38,10 +39,28 @@ import net.minecraft.world.level.levelgen.synth.SimplexNoise;
 import net.minecraft.world.level.levelgen.synth.SmearedPerlinNoise;
 
 final class DensityGraphCompiler {
+  private static final int PERMUTATION_SIZE = 256;
+  private static final int WORDS_PER_PERMUTATION = PERMUTATION_SIZE / Integer.BYTES;
+  private static final int OFFSETS_PER_NOISE = 3;
+  private static final String SEED_PARAMETERS = ", __global const uint *rwP,"
+      + " __global const double *rwO";
+  private static final String COLUMN_PARAMETERS = ", __global const float *rwCols,"
+      + " int rwColumn, int rwStride, __global const float4 *rwAxes,"
+      + " __global const int *rwGeometry";
+
   private final RandomState state;
   private final IdentityHashMap<Object, String> names = new IdentityHashMap<>();
   private final StringBuilder source = new StringBuilder();
+  private final IdentityHashMap<DensityFunction, String> bounds = new IdentityHashMap<>();
+  private final List<DensityFunction> columns = new ArrayList<>();
+  private final List<SeedAxisLayer> axisLayers = new ArrayList<>();
+  private final IdentityHashMap<Noise, Integer> noiseIndices = new IdentityHashMap<>();
+  private int[] permutations = new int[0];
+  private double[] offsets = new double[0];
   private int next;
+  private boolean seedGrid;
+  private boolean partition;
+  private SeedFloorKernels floorKernels;
 
   DensityGraphCompiler(RandomState state) {
     this.state = state;
@@ -63,10 +82,173 @@ final class DensityGraphCompiler {
           .append(entry)
           .append("(p[i*3],p[i*3+1],p[i*3+2]));}\n");
     }
+    return withKernels(kernels.toString());
+  }
+
+  SeedGrid compileSeedGrid(DensityFunction root, boolean partitioned) {
+    seedGrid = true;
+    if (partitioned) {
+      return compilePartitioned(root);
+    }
+    String entry = function(root);
+    return seedSource("""
+        __kernel void sample(__global const int *grid, __global float *out%s) {
+          int i = get_global_id(0);
+          int stride = grid[3] * grid[4];
+          int x = grid[0] + (i / grid[4] %% grid[3]) * grid[5];
+          int y = grid[1] + (i %% grid[4]) * grid[6];
+          int z = grid[2] + (i / stride) * grid[7];
+          out[i] = %s(x, y, z, rwP, rwO);
+        }
+        """.formatted(SEED_PARAMETERS, entry), Float.NaN);
+  }
+
+  SeedGrid compileSeedFloors(DensityFunction root, DensityFunction density,
+      InterpolatedFunction shared) {
+    floorKernels = new SeedFloorKernels(density, shared);
+    return compileSeedGrid(root, true);
+  }
+
+  private SeedGrid compilePartitioned(DensityFunction root) {
+    float magnitude = Math.max(Math.abs(root.range().min()), Math.abs(root.range().max()));
+    float tolerance = -32 * Math.ulp(magnitude);
+    if (!Float.isFinite(tolerance)) {
+      throw new UnsupportedOperationException("Nonfinite seed corner range");
+    }
+    partition = true;
+    String detail = function(root);
+    String proof = densityBounds(root);
+    partition = false;
+    names.clear();
+    var choices = new StringBuilder();
+    for (int i = 0; i < columns.size(); i++) {
+      choices.append("case ").append(i).append(": value = ")
+          .append(function(columns.get(i))).append("(x, 0, z, rwP, rwO); break;\n");
+    }
+    String axisKernel = axisLayers.isEmpty() ? "" : compileAxes();
+    String kernels = """
+        __kernel void columns(__global const int *g, __global float *output%s) {
+          int i = get_global_id(0);
+          int stride = g[3] * g[8];
+          int col = i %% stride;
+          int x = g[0] + (col %% g[3]) * g[5];
+          int z = g[2] + (col / g[3]) * g[7];
+          float value = 0.0f;
+          switch (i / stride) {
+          %s
+          }
+          output[i] = value;
+        }
+        __kernel void sample(__global const int *g, __global float *output,
+                             __global const float *values%s,
+                             __global const float4 *axes) {
+          int i = get_global_id(0);
+          int stride = g[3] * g[8];
+          int col = i %% stride;
+          int x = g[0] + (col %% g[3]) * g[5];
+          int y = g[1] + (i / stride) * g[6];
+          int z = g[2] + (col / g[3]) * g[7];
+          float upper = %s(x,y,z,rwP,rwO,values,col,stride,axes,g).y;
+          output[i] = upper < %s ? -INFINITY : %s(x,y,z,rwP,rwO,values,col,stride,axes,g);
+        }
+        """.formatted(SEED_PARAMETERS, choices, SEED_PARAMETERS, proof, f(tolerance), detail);
+    String floors = floorKernels == null ? "" : floorKernels.source(this::function,
+        SEED_PARAMETERS, tolerance);
+    return seedSource(axisKernel + kernels + floors, tolerance);
+  }
+
+  private SeedGrid seedSource(String kernels, float tolerance) {
+    int noises = noiseIndices.size();
+    return new SeedGrid(withKernels(kernels), columns.size(), axisLayers.size(), tolerance,
+        floorKernels != null,
+        Arrays.copyOf(permutations, noises * WORDS_PER_PERMUTATION),
+        Arrays.copyOf(offsets, noises * OFFSETS_PER_NOISE));
+  }
+
+  record SeedGrid(String source, int columns, int axisLayers, float negativeTolerance,
+      boolean hasFloors, int[] permutations, double[] offsets) {
+    boolean partitioned() {
+      return Float.isFinite(negativeTolerance);
+    }
+  }
+
+  private String densityBounds(DensityFunction node) {
+    String cached = bounds.get(node);
+    if (cached != null) {
+      return cached;
+    }
+    int axes = node.domainAxes();
+    if (node instanceof DensityFunctions.HolderHolder holder
+        && (axes & DensityFunction.AXIS_Y) != 0) {
+      return densityBounds(holder.function().value());
+    }
+    if (node instanceof CacheFunction cache && (axes & DensityFunction.AXIS_Y) != 0) {
+      return densityBounds(cache.input());
+    }
+    if (node instanceof BlendDensityFunction blend) {
+      return densityBounds(blend.input());
+    }
+    String body;
+    if ((axes & DensityFunction.AXIS_Y) == 0 || axes == DensityFunction.AXIS_Y) {
+      body = "float v=" + call(node) + ";return interval_valid((float2)(v,v));";
+    } else if (node instanceof BinaryFunction binary) {
+      String a = densityBounds(binary.left()) + arguments("x,y,z");
+      String b = densityBounds(binary.right()) + arguments("x,y,z");
+      body = "return interval_" + binary.type().name().toLowerCase(Locale.ROOT) + "(" + a
+          + "," + b + ");";
+    } else if (node instanceof ClampFunction clamp) {
+      String a = densityBounds(clamp.input()) + arguments("x,y,z");
+      body = "return interval_clamp(" + a + "," + f(clamp.min()) + "," + f(clamp.max()) + ");";
+    } else if (node instanceof LerpFunction lerp) {
+      String alpha = densityBounds(lerp.alpha()) + arguments("x,y,z");
+      String first = densityBounds(lerp.first()) + arguments("x,y,z");
+      String second = densityBounds(lerp.second()) + arguments("x,y,z");
+      body = "float2 t=" + alpha + "; if(t.x==0&&t.y==0)return " + first
+          + ";if(t.x==1&&t.y==1)return " + second + ";float2 a=" + first + ",b=" + second
+          + ";return interval_add(a,interval_mul(t,interval_sub(b,a)));";
+    } else if (node instanceof RangeChoiceFunction choice) {
+      String test = densityBounds(choice.input()) + arguments("x,y,z");
+      String inside = densityBounds(choice.whenInRange()) + arguments("x,y,z");
+      String outside = densityBounds(choice.whenOutOfRange()) + arguments("x,y,z");
+      body = "float2 t=" + test + ";"
+          + "if(t.x>=" + f(choice.minInclusive()) + "&&t.y<" + f(choice.maxExclusive())
+          + ")return " + inside + ";if(t.y<" + f(choice.minInclusive()) + "||t.x>="
+          + f(choice.maxExclusive()) + ")return " + outside + ";float2 a=" + inside
+          + ",b=" + outside + ";return interval_union(a,b);";
+    } else if (node instanceof UnaryFunction unary
+        && (unary.type() == UnaryFunction.Type.HALF_NEGATIVE
+            || unary.type() == UnaryFunction.Type.QUARTER_NEGATIVE)) {
+      String a = densityBounds(unary.input()) + arguments("x,y,z");
+      String k = unary.type() == UnaryFunction.Type.HALF_NEGATIVE ? "0.5f" : "0.25f";
+      body = "float2 a=" + a + ";return (float2)(a.x>0?a.x:a.x*" + k + ",a.y>0?a.y:a.y*"
+          + k + ");";
+    } else {
+      var range = node.range();
+      body = "return (float2)("
+          + (Float.isFinite(range.min()) ? f(range.min()) : "(-INFINITY)") + ","
+          + (Float.isFinite(range.max()) ? f(range.max()) : "INFINITY") + ");";
+    }
+    String name = "iv" + next++;
+    bounds.put(node, name);
+    source.append("float2 ").append(name).append("(int x,int y,int z")
+        .append(SEED_PARAMETERS).append(COLUMN_PARAMETERS).append("){")
+        .append(body).append("}\n");
+    return name;
+  }
+
+  private String arguments(String xyz) {
+    String grid = partition ? ", rwCols, rwColumn, rwStride, rwAxes, rwGeometry" : "";
+    return "(" + xyz + seedArguments() + grid + ")";
+  }
+
+  private String seedArguments() {
+    return seedGrid ? ", rwP, rwO" : "";
+  }
+
+  private String withKernels(String kernels) {
     return "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n#pragma OPENCL FP_CONTRACT OFF\n"
-        + HELPERS
-        + source
-        + kernels;
+        + HELPERS + (seedGrid ? SEED_HELPERS : "")
+        + (axisLayers.isEmpty() ? "" : SEED_AXIS_HELPERS) + source + kernels;
   }
 
   static String kernelName(int index) {
@@ -88,11 +270,12 @@ final class DensityGraphCompiler {
   }
 
   private String define(Object key, String body) {
-    return define(key, body, "int x,int y,int z");
+    return define(key, body, "int x,int y,int z"
+        + (seedGrid ? SEED_PARAMETERS : "") + (partition ? COLUMN_PARAMETERS : ""));
   }
 
   private String call(DensityFunction f) {
-    return function(f) + "(x,y,z)";
+    return function(f) + arguments("x,y,z");
   }
 
   private static String f(double v) {
@@ -117,6 +300,11 @@ final class DensityGraphCompiler {
     if (cached != null) {
       return cached;
     }
+    if (partition && node.domainAxes() != 0 && (node.domainAxes() & DensityFunction.AXIS_Y) == 0) {
+      int index = columns.size();
+      columns.add(node);
+      return define(node, "return rwCols[" + index + "*rwStride + rwColumn];");
+    }
     String body;
     if (node instanceof ConstantFunction n) {
       body = "return " + f(n.value()) + ";";
@@ -135,12 +323,15 @@ final class DensityGraphCompiler {
             case ADD -> "a+b";
             case SUB -> "a-b";
             case MUL -> "a*b";
-            case DIV -> "a/b";
-            case MIN -> "fmin(a,b)";
-            case MAX -> "fmax(a,b)";
+            case DIV -> seedGrid ? "rw_div(a,b)" : "a/b";
+            case MIN -> seedGrid ? "rw_min(a,b)" : "fmin(a,b)";
+            case MAX -> seedGrid ? "rw_max(a,b)" : "fmax(a,b)";
           };
       body = "float a=" + a + ",b=" + b + ";return " + expr + ";";
     } else if (node instanceof UnaryFunction n) {
+      if (seedGrid && (n.type() == UnaryFunction.Type.LOG || n.type() == UnaryFunction.Type.SQRT)) {
+        throw new UnsupportedOperationException("Exact seed sampling requires portable math");
+      }
       String expr =
           switch (n.type()) {
             case ABS -> "fabs(a)";
@@ -149,7 +340,7 @@ final class DensityGraphCompiler {
             case SQRT -> "sqrt(a)";
             case HALF_NEGATIVE -> "a>0.0f?a:a*0.5f";
             case QUARTER_NEGATIVE -> "a>0.0f?a:a*0.25f";
-            case RECIPROCAL -> "1.0f/a";
+            case RECIPROCAL -> seedGrid ? "rw_div(1.0f,a)" : "1.0f/a";
             case NEGATE -> "-a";
             case SQUEEZE -> "a/2.0f-a*a*a/24.0f";
             case LOG -> "log(a)";
@@ -164,16 +355,15 @@ final class DensityGraphCompiler {
               + expr
               + ";";
     } else if (node instanceof ClampFunction n) {
-      body = "return clamp(" + call(n.input()) + "," + f(n.min()) + "," + f(n.max()) + ");";
+      body = "return " + (seedGrid ? "rw_clamp(" : "clamp(")
+          + call(n.input()) + "," + f(n.min()) + "," + f(n.max()) + ");";
     } else if (node instanceof LerpFunction n) {
-      body =
-          "float a="
-              + call(n.alpha())
-              + ",b="
-              + call(n.first())
-              + ",c="
-              + call(n.second())
-              + ";return rw_lerp(a,b,c);";
+      String first = call(n.first());
+      String second = call(n.second());
+      String expression = "rw_lerp(a," + first + "," + second + ")";
+      body = "float a=" + call(n.alpha()) + ";return "
+          + (seedGrid ? "a==0.0f?" + first + ":a==1.0f?" + second + ":" : "")
+          + expression + ";";
     } else if (node instanceof RangeChoiceFunction n) {
       body =
           "float a="
@@ -198,6 +388,7 @@ final class DensityGraphCompiler {
       }
       body = b + "return " + call(n.functions().getLast()) + ";";
     } else if (node instanceof DistanceToPointFunction n) {
+      requireScalarMode(node);
       String expr =
           switch (n.metric()) {
             case EUCLIDEAN -> "sqrt(a*a+b*b+c*c)";
@@ -237,15 +428,17 @@ final class DensityGraphCompiler {
           };
       body = "return " + f(n.fromValue()) + "+(float)(" + coord + ")*" + f(factor) + ";";
     } else if (node instanceof SliceFunction n) {
+      if (partition && n.axis().ordinal() != 1) {
+        throw new UnsupportedOperationException("Partitioned grid requires Y slices");
+      }
       String[] xyz = {"x", "y", "z"};
       xyz[n.axis().ordinal()] = Integer.toString(n.coordinate());
-      body = "return " + function(n.input()) + "(" + String.join(",", xyz) + ");";
+      body = "return " + function(n.input()) + arguments(String.join(",", xyz)) + ";";
     } else if (node instanceof FindTopSurfaceFunction n) {
       String density = function(n.density()), upper = function(n.upperBound());
       body =
           "int top=(int)floor("
-              + upper
-              + "(x,0,z)/"
+              + (seedGrid ? "(double)" : "") + upper + arguments("x,0,z") + "/"
               + f(n.cellHeight())
               + ")*"
               + n.cellHeight()
@@ -255,10 +448,11 @@ final class DensityGraphCompiler {
               + n.cellHeight()
               + ")if("
               + density
-              + "(x,yy,z)>0.0f)return (float)yy;return "
+              + arguments("x,yy,z") + ">0.0f)return (float)yy;return "
               + f(n.lowerBound())
               + ";";
     } else if (node instanceof InterpolatedFunction n) {
+      requireScalarMode(node);
       String child = function(n.input());
       int w = n.cellSizeXz(), h = n.cellSizeY();
       body =
@@ -317,6 +511,7 @@ final class DensityGraphCompiler {
               + w
               + "))));";
     } else if (node instanceof EndIslandFunction) {
+      requireScalarMode(node);
       Object seeded = state.getSampler(node);
       while (DensityGraphReflection.read(seeded, "islandNoise") == null) {
         seeded = read(seeded, "input");
@@ -364,7 +559,7 @@ final class DensityGraphCompiler {
               + d(n.xzScale())
               + "+(double)"
               + call(n.shiftZ())
-              + ");";
+              + seedArguments() + ");";
     } else if (node instanceof ShiftNoiseFunction n) {
       NoiseFunction plain =
           new NoiseFunction(
@@ -381,15 +576,25 @@ final class DensityGraphCompiler {
               : node instanceof ShiftNoiseFunction.ShiftB
                   ? "(double)z*0.25,(double)x*0.25,0.0"
                   : "(double)x*0.25,(double)y*0.25,(double)z*0.25";
-      body = "return " + noise(noise) + "(" + xyz + ")*4.0f;";
+      body = "return " + noise(noise) + "(" + xyz + seedArguments() + ")*4.0f;";
     } else if (node instanceof SplineFunction n) {
       return spline(n.spline());
-    } else if (node instanceof BlendedNoise) {
-      return sampler(state.getSampler(node));
+    } else if (node instanceof BlendedNoise blend) {
+      var nativeSampler = state.getSampler(blend);
+      if (partition && nativeSampler instanceof LerpFunction.Sampler mix
+          && mix.first() instanceof NoiseFunction.Sampler first
+          && mix.second() instanceof NoiseFunction.Sampler second
+          && first.noise() instanceof NoiseStack && second.noise() instanceof NoiseStack) {
+        body = sampleBlendedAxes(mix, first, second);
+      } else {
+        return sampler(nativeSampler);
+      }
     } else if (node instanceof PowFunction n) {
+      requireScalarMode(node);
       body =
           "return (float)pow((double)" + call(n.base()) + ",(double)" + call(n.exponent()) + ");";
     } else if (node instanceof RoundFunction n) {
+      requireScalarMode(node);
       String op =
           switch (n.type()) {
             case FLOOR -> "floor(a/b)";
@@ -412,6 +617,13 @@ final class DensityGraphCompiler {
     return define(node, body);
   }
 
+  private void requireScalarMode(DensityFunction node) {
+    if (seedGrid) {
+      throw new UnsupportedOperationException(
+          "Exact seed sampling cannot compile " + node.getClass().getSimpleName());
+    }
+  }
+
   private String sampler(DensitySampler s) {
     if (s instanceof NoiseFunction.Sampler n) {
       return define(
@@ -424,26 +636,25 @@ final class DensityGraphCompiler {
               + d(n.yScale())
               + ",(double)z*"
               + d(n.xzScale())
-              + ");");
+              + seedArguments() + ");");
     }
     if (s instanceof BinaryFunction.ConstAddSampler n) {
-      return define(s, "return " + sampler(n.left()) + "(x,y,z)+" + f(n.right()) + ";");
+      return define(s,
+          "return " + sampler(n.left()) + arguments("x,y,z") + "+" + f(n.right()) + ";");
     }
     if (s instanceof ClampFunction.Sampler n) {
       return define(
           s,
-          "return clamp(" + sampler(n.input()) + "(x,y,z)," + f(n.min()) + "," + f(n.max()) + ");");
+          "return clamp(" + sampler(n.input()) + arguments("x,y,z") + "," + f(n.min()) + ","
+              + f(n.max()) + ");");
     }
     if (s instanceof LerpFunction.Sampler n) {
+      String first = sampler(n.first()) + arguments("x,y,z");
+      String second = sampler(n.second()) + arguments("x,y,z");
       return define(
           s,
-          "return rw_lerp("
-              + sampler(n.alpha())
-              + "(x,y,z),"
-              + sampler(n.first())
-              + "(x,y,z),"
-              + sampler(n.second())
-              + "(x,y,z));");
+          "float a=" + sampler(n.alpha()) + arguments("x,y,z") + "; return a==0.0f ? " + first
+              + " : a==1.0f ? " + second + " : rw_lerp(a," + first + "," + second + ");");
     }
     throw new UnsupportedOperationException("Unsupported blended sampler " + s.getClass());
   }
@@ -460,7 +671,7 @@ final class DensityGraphCompiler {
     float[] loc = n.locations(), der = n.derivatives();
     List<String> vals = new ArrayList<>();
     for (CubicSpline<?> v : n.values()) {
-      vals.add(spline(v) + "(x,y,z)");
+      vals.add(spline(v) + arguments("x,y,z"));
     }
     StringBuilder b = new StringBuilder("float t=" + input + ";");
     b.append("if(t<")
@@ -477,9 +688,9 @@ final class DensityGraphCompiler {
           .append(f(loc[i + 1]))
           .append("){float h=")
           .append(f(loc[i + 1] - loc[i]))
-          .append(",a=(t-")
+          .append(seedGrid ? ",a=rw_div(t-" : ",a=(t-")
           .append(f(loc[i]))
-          .append(")/h,v0=")
+          .append(seedGrid ? ",h),v0=" : ")/h,v0=")
           .append(vals.get(i))
           .append(",v1=")
           .append(vals.get(i + 1))
@@ -519,29 +730,40 @@ final class DensityGraphCompiler {
             .append(d(((Number) read(layer, "frequency")).doubleValue()))
             .append(",z*")
             .append(d(((Number) read(layer, "frequency")).doubleValue()))
-            .append(");");
+            .append(seedArguments()).append(");");
       }
-      return define(noise, b + "return v;", "double x,double y,double z");
+      return defineNoise(noise, b + "return v;");
     }
     if (!(noise instanceof PerlinNoise)) {
       throw new UnsupportedOperationException("Unsupported noise " + noise.getClass());
     }
-    String perm = "perm" + next++;
-    byte[] p = (byte[]) read(noise, "perms");
-    source.append("__constant uchar ").append(perm).append("[256]={");
-    for (byte v : p) {
-      source.append(v & 255).append(',');
+    String perm;
+    String ox;
+    String oy;
+    String oz;
+    if (seedGrid) {
+      int index = noiseIndices.computeIfAbsent(noise, this::appendSeed);
+      int offset = index * OFFSETS_PER_NOISE;
+      perm = "rwP+" + index * WORDS_PER_PERMUTATION;
+      ox = "rwO[" + offset + "]";
+      oy = "rwO[" + (offset + 1) + "]";
+      oz = "rwO[" + (offset + 2) + "]";
+    } else {
+      perm = "perm" + next++;
+      byte[] p = (byte[]) read(noise, "perms");
+      source.append("__constant uchar ").append(perm).append("[256]={");
+      for (byte value : p) {
+        source.append(value & 255).append(',');
+      }
+      source.append("};\n");
+      ox = d(((Number) read(noise, "offsetX")).doubleValue());
+      oy = d(((Number) read(noise, "offsetY")).doubleValue());
+      oz = d(((Number) read(noise, "offsetZ")).doubleValue());
     }
-    source.append("};\n");
-    String body =
-        "double xx=rw_wrap(x)+"
-            + d(((Number) read(noise, "offsetX")).doubleValue())
-            + ",yy=rw_wrap(y)+"
-            + d(((Number) read(noise, "offsetY")).doubleValue())
-            + ",zz=rw_wrap(z)+"
-            + d(((Number) read(noise, "offsetZ")).doubleValue())
-            + ";int ix=(int)floor(xx),iy=(int)floor(yy),iz=(int)floor(zz);float"
-            + " rx=(float)(xx-ix),ry=(float)(yy-iy),rz=(float)(zz-iz),oy=ry;";
+    String body = "double xx=rw_wrap(x)+" + ox + ",yy=rw_wrap(y)+" + oy
+        + ",zz=rw_wrap(z)+" + oz
+        + ";int ix=(int)floor(xx),iy=(int)floor(yy),iz=(int)floor(zz);float"
+        + " rx=(float)(xx-ix),ry=(float)(yy-iy),rz=(float)(zz-iz),oy=ry;";
     if (noise instanceof SmearedPerlinNoise) {
       double scale = ((Number) read(noise, "fudgeYScale")).doubleValue();
       body +=
@@ -553,8 +775,99 @@ final class DensityGraphCompiler {
               + d(scale)
               + ");";
     }
-    body += "return rw_perlin(" + perm + ",ix,iy,iz,rx,ry,rz,oy);";
-    return define(noise, body, "double x,double y,double z");
+    body += "return " + (seedGrid ? "rw_seed_perlin(" : "rw_perlin(")
+        + perm + ",ix,iy,iz,rx,ry,rz,oy);";
+    return defineNoise(noise, body);
+  }
+
+  private String compileAxes() {
+    var cases = new StringBuilder();
+    for (int i = 0; i < axisLayers.size(); i++) {
+      var layer = axisLayers.get(i);
+      cases.append("case ").append(i).append(": out[i]=rw_axis_parameter(block,axis,")
+          .append(d(layer.horizontal())).append(',').append(d(layer.vertical())).append(',')
+          .append(d(layer.frequency())).append(',').append(d(layer.smear()))
+          .append(",rwO+").append(layer.seedIndex() * OFFSETS_PER_NOISE).append("); break;\n");
+    }
+    return """
+        __kernel void axes(__global const int *g, __global float4 *out%s) {
+          int i = get_global_id(0);
+          int pitch = max(g[3],max(g[4],g[8]));
+          int axis = (i / pitch) %% 3, pos = i %% pitch;
+          int size = axis == 0 ? g[3] : axis == 1 ? g[4] : g[8];
+          if (pos >= size) return;
+          int block = g[axis] + pos*g[axis+5];
+          switch (i / (pitch*3)) {
+          %s
+          }
+        }
+        """.formatted(SEED_PARAMETERS, cases);
+  }
+
+  private String sampleBlendedAxes(LerpFunction.Sampler mix, NoiseFunction.Sampler first,
+      NoiseFunction.Sampler second) {
+    String alpha = sampler(mix.alpha()) + arguments("x,y,z");
+    String fallback = sampler(mix) + arguments("x,y,z");
+    String low = sampleAxisStack(first, "a");
+    String high = sampleAxisStack(second, "b");
+    return """
+        __global const int *g = rwGeometry;
+        int gx = rwColumn %% g[3], gz = rwColumn / g[3], gy = (y - g[1]) / g[6];
+        if (x != g[0]+gx*g[5] || y != g[1]+gy*g[6] || gy < 0 || gy >= g[4]
+            || z != g[2]+gz*g[7]) return %s;
+        int pitch = max(g[3],max(g[4],g[8]));
+        float t = %s, a = 0.0f, b = 0.0f;
+        if (t != 1.0f) { %s }
+        if (t != 0.0f) { %s }
+        return t == 0.0f ? a : t == 1.0f ? b : rw_lerp(t,a,b);
+        """.formatted(fallback, alpha, low, high);
+  }
+
+  private String sampleAxisStack(NoiseFunction.Sampler stack, String accumulator) {
+    Object[] layers = (Object[]) read(stack.noise(), "layers");
+    var body = new StringBuilder();
+    for (Object layer : layers) {
+      Noise noise = (Noise) read(layer, "noise");
+      if (!(noise instanceof SmearedPerlinNoise)) {
+        throw new UnsupportedOperationException("Seed axis reuse requires smeared Perlin noise");
+      }
+      int key = noiseIndices.computeIfAbsent(noise, this::appendSeed);
+      int offset = 3 * axisLayers.size();
+      axisLayers.add(new SeedAxisLayer(key, stack.xzScale(), stack.yScale(),
+          ((Number) read(layer, "frequency")).doubleValue(),
+          ((Number) read(noise, "fudgeYScale")).doubleValue()));
+      body.append(accumulator).append("+=")
+          .append(f(((Number) read(layer, "amplitude")).floatValue())).append('*')
+          .append("rw_axis_perlin(rwP+").append(key * WORDS_PER_PERMUTATION)
+          .append(",rwAxes+pitch*").append(offset).append(",pitch,gx,gy,gz);");
+    }
+    return body.toString();
+  }
+
+  private record SeedAxisLayer(int seedIndex, double horizontal, double vertical,
+      double frequency, double smear) {}
+
+  private String defineNoise(Noise noise, String body) {
+    return define(noise, body, "double x,double y,double z" + (seedGrid ? SEED_PARAMETERS : ""));
+  }
+
+  private int appendSeed(Noise noise) {
+    int index = noiseIndices.size();
+    int firstWord = index * WORDS_PER_PERMUTATION;
+    if (firstWord == permutations.length) {
+      permutations = Arrays.copyOf(permutations,
+          Math.max(WORDS_PER_PERMUTATION, permutations.length * 2));
+      offsets = Arrays.copyOf(offsets, Math.max(OFFSETS_PER_NOISE, offsets.length * 2));
+    }
+    byte[] bytes = (byte[]) read(noise, "perms");
+    for (int i = 0; i < PERMUTATION_SIZE; i++) {
+      permutations[firstWord + i / Integer.BYTES] |= (bytes[i] & 255) << (8 * (i % Integer.BYTES));
+    }
+    int offset = index * OFFSETS_PER_NOISE;
+    offsets[offset] = ((Number) read(noise, "offsetX")).doubleValue();
+    offsets[offset + 1] = ((Number) read(noise, "offsetY")).doubleValue();
+    offsets[offset + 2] = ((Number) read(noise, "offsetZ")).doubleValue();
+    return index;
   }
 
   private static final String HELPERS =
@@ -584,4 +897,101 @@ final class DensityGraphCompiler {
         return rw_lerp(az,rw_lerp(ay,rw_lerp(ax,rw_dot(rw_p(p,a+z),rx,ry,rz),rw_dot(rw_p(p,c+z),rx-1.0f,ry,rz)),rw_lerp(ax,rw_dot(rw_p(p,b+z),rx,ry-1.0f,rz),rw_dot(rw_p(p,d+z),rx-1.0f,ry-1.0f,rz))),rw_lerp(ay,rw_lerp(ax,rw_dot(rw_p(p,a+z+1),rx,ry,rz-1.0f),rw_dot(rw_p(p,c+z+1),rx-1.0f,ry,rz-1.0f)),rw_lerp(ax,rw_dot(rw_p(p,b+z+1),rx,ry-1.0f,rz-1.0f),rw_dot(rw_p(p,d+z+1),rx-1.0f,ry-1.0f,rz-1.0f))));
       }
       """;
+
+  private static final String SEED_HELPERS = """
+      float rw_div(float x,float y) { return (float)((double)x/(double)y); }
+      float rw_min(float a,float b) {
+        if (isnan(a)) return a;
+        if (isnan(b)) return b;
+        if (a == b && a == 0.0f) return as_float(as_uint(a) | as_uint(b));
+        return a < b ? a : b;
+      }
+      float rw_max(float a,float b) {
+        if (isnan(a)) return a;
+        if (isnan(b)) return b;
+        if (a == b && a == 0.0f) return as_float(as_uint(a) & as_uint(b));
+        return a > b ? a : b;
+      }
+      float rw_clamp(float a,float lo,float hi) { return rw_min(rw_max(a,lo),hi); }
+      float2 interval_valid(float2 v) {
+        return any(isnan(v)) || v.x > v.y ? (float2)(-INFINITY,INFINITY) : v;
+      }
+      float2 interval_add(float2 a,float2 b) { return interval_valid(a+b); }
+      float2 interval_sub(float2 a,float2 b) { return interval_valid(a-b.yx); }
+      float2 interval_min(float2 a,float2 b) {
+        return interval_valid((float2)(rw_min(a.x,b.x),rw_min(a.y,b.y)));
+      }
+      float2 interval_max(float2 a,float2 b) {
+        return interval_valid((float2)(rw_max(a.x,b.x),rw_max(a.y,b.y)));
+      }
+      float2 interval_clamp(float2 a,float lo,float hi) {
+        return interval_valid((float2)(rw_clamp(a.x,lo,hi),rw_clamp(a.y,lo,hi)));
+      }
+      float2 interval_union(float2 a,float2 b) {
+        return interval_valid((float2)(rw_min(a.x,b.x),rw_max(a.y,b.y)));
+      }
+      float2 interval_mul(float2 a,float2 b) {
+        if (!all(isfinite(a)) || !all(isfinite(b))) return (float2)(-INFINITY,INFINITY);
+        float2 lo=a.x*b, hi=a.y*b;
+        return (float2)(fmin(fmin(lo.x,lo.y),fmin(hi.x,hi.y)),
+                        fmax(fmax(lo.x,lo.y),fmax(hi.x,hi.y)));
+      }
+      float2 interval_div(float2 a,float2 b) {
+        if (!(b.x>0 || b.y<0) || !all(isfinite(a)) || !all(isfinite(b)))
+          return (float2)(-INFINITY,INFINITY);
+        float2 lo=(float2)(rw_div(a.x,b.x),rw_div(a.x,b.y));
+        float2 hi=(float2)(rw_div(a.y,b.x),rw_div(a.y,b.y));
+        return (float2)(fmin(fmin(lo.x,lo.y),fmin(hi.x,hi.y)),
+                        fmax(fmax(lo.x,lo.y),fmax(hi.x,hi.y)));
+      }
+      int rw_seed_perm(__global const uint *p,int i) {
+        return (p[(i & 255) >> 2] >> ((i & 3) * 8)) & 255;
+      }
+      #if defined(__clang__)
+      __attribute__((noinline))
+      #endif
+      float rw_seed_perlin(__global const uint *p, int x, int y, int z,
+                           float rx, float ry, float rz, float oy) {
+        int x0 = rw_seed_perm(p,x), x1 = rw_seed_perm(p,x+1);
+        int a = rw_seed_perm(p,x0+y), b = rw_seed_perm(p,x0+y+1);
+        int c = rw_seed_perm(p,x1+y), d = rw_seed_perm(p,x1+y+1);
+        float ax = rw_smooth(rx), ay = rw_smooth(oy), az = rw_smooth(rz);
+        float rx1 = rx-1.0f, ry1 = ry-1.0f, rz1 = rz-1.0f;
+        float a0 = rw_lerp(ax, rw_dot(rw_seed_perm(p,a+z),rx,ry,rz),
+                               rw_dot(rw_seed_perm(p,c+z),rx1,ry,rz));
+        float b0 = rw_lerp(ax, rw_dot(rw_seed_perm(p,b+z),rx,ry1,rz),
+                               rw_dot(rw_seed_perm(p,d+z),rx1,ry1,rz));
+        float a1 = rw_lerp(ax, rw_dot(rw_seed_perm(p,a+z+1),rx,ry,rz1),
+                               rw_dot(rw_seed_perm(p,c+z+1),rx1,ry,rz1));
+        float b1 = rw_lerp(ax, rw_dot(rw_seed_perm(p,b+z+1),rx,ry1,rz1),
+                               rw_dot(rw_seed_perm(p,d+z+1),rx1,ry1,rz1));
+        return rw_lerp(az, rw_lerp(ay,a0,b0), rw_lerp(ay,a1,b1));
+      }
+      """;
+
+  private static final String SEED_AXIS_HELPERS = """
+      float4 rw_axis_parameter(int block, int axis, double horizontal, double vertical,
+                               double frequency, double smear, __global const double *offsets) {
+        double coord = (double)block * (axis == 1 ? vertical : horizontal) * frequency;
+        double position = rw_wrap(coord) + offsets[axis];
+        int lattice = (int)floor(position);
+        double relative = position-lattice;
+        float fraction = (float)relative;
+        float displacement = fraction;
+        if (axis == 1) {
+          double limit = coord >= 0.0 && coord < relative ? coord : relative;
+          displacement = (float)(relative - floor(limit/smear + 0x1.ad7f2ap-24) * smear);
+        }
+        return (float4)(as_float(lattice),displacement,fraction,0.0f);
+      }
+      #if defined(__clang__)
+      __attribute__((noinline))
+      #endif
+      float rw_axis_perlin(__global const uint *p, __global const float4 *grid,
+                           int pitch, int x, int y, int z) {
+        float4 a = grid[x], b = grid[pitch+y], c = grid[2*pitch+z];
+        return rw_seed_perlin(p,as_int(a.x),as_int(b.x),as_int(c.x),a.y,b.y,c.y,b.z);
+      }
+      """;
 }
+

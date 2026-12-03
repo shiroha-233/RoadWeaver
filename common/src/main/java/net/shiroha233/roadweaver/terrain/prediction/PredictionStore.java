@@ -5,17 +5,21 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntConsumer;
 import java.util.function.LongConsumer;
 import org.slf4j.LoggerFactory;
 
@@ -23,7 +27,7 @@ import org.slf4j.LoggerFactory;
 final class PredictionStore implements AutoCloseable {
   @FunctionalInterface
   interface Generator {
-    PredictedTile predict(int tx, int tz);
+    PredictedTile predict(int tx, int tz, IntConsumer completedRows);
   }
 
   private final Path directory;
@@ -65,27 +69,64 @@ final class PredictionStore implements AutoCloseable {
     long total = (long) width * ((maxZ >> 8) - z0 + 1);
     AtomicLong cursor = new AtomicLong();
     var lanes = new CompletableFuture<?>[(int) Math.min(workers, total)];
+    var tasks = new ArrayList<Future<?>>(lanes.length);
     for (int i = 0; i < lanes.length; i++) {
-      lanes[i] = CompletableFuture.runAsync(() -> {
+      var lane = new CompletableFuture<Void>();
+      lanes[i] = lane;
+      tasks.add(jobs.submit(() -> {
         try {
           for (long n; (n = cursor.getAndIncrement()) < total; ) {
+            checkActive();
             int tx = x0 + (int) (n % width);
             int tz = z0 + (int) (n / width);
-            if (missingOnly && hasTile(tx, tz)) continue;
-            tile(tx, tz);
-            int x = tx * PredictedTile.SIZE;
-            int z = tz * PredictedTile.SIZE;
-            long columns = (long) (Math.min(maxX, x + 255) - Math.max(minX, x) + 1)
-                * (Math.min(maxZ, z + 255) - Math.max(minZ, z) + 1);
-            progress.accept(columns);
+            if (missingOnly && hasTile(tx, tz)) {
+              continue;
+            }
+            prepareTile(tx, tz, minX, minZ, maxX, maxZ, progress);
           }
-        } catch (RuntimeException failure) {
+          lane.complete(null);
+        } catch (RuntimeException | Error failure) {
           cursor.set(total);
-          throw failure;
+          lane.completeExceptionally(failure);
         }
-      }, jobs);
+      }));
     }
-    return CompletableFuture.allOf(lanes);
+    var prepared = CompletableFuture.allOf(lanes);
+    prepared.whenComplete((result, failure) -> {
+      if (prepared.isCancelled()) {
+        tasks.forEach(task -> task.cancel(true));
+      }
+    });
+    return prepared;
+  }
+
+  private void prepareTile(int tx, int tz, int minX, int minZ, int maxX, int maxZ,
+      LongConsumer progress) {
+    int size = PredictedTile.SIZE;
+    int x = tx * size;
+    int z = tz * size;
+    int width = Math.min(maxX, x + size - 1) - Math.max(minX, x) + 1;
+    int firstRow = Math.max(minZ, z) - z;
+    int endRow = Math.min(maxZ, z + size - 1) - z + 1;
+    var reportRows = new IntConsumer() {
+      private int reportedRow = firstRow;
+
+      @Override
+      public void accept(int rows) {
+        int throughRow = Math.min(endRow, rows);
+        if (throughRow > reportedRow) {
+          progress.accept((long) width * (throughRow - reportedRow));
+          reportedRow = throughRow;
+        }
+      }
+    };
+    tile(tx, tz, rows -> {
+      if (rows < size) {
+        reportRows.accept(rows);
+      }
+    });
+    checkActive();
+    reportRows.accept(size);
   }
 
   boolean hasTile(int tx, int tz) {
@@ -186,37 +227,50 @@ final class PredictionStore implements AutoCloseable {
   }
 
   PredictedTile tile(int tx, int tz) {
+    return tile(tx, tz, rows -> {});
+  }
+
+  private PredictedTile tile(int tx, int tz, IntConsumer completedRows) {
     long key = key(tx, tz);
-    CompletableFuture<PredictedTile> future;
-    boolean owner;
-    synchronized (this) {
-      checkActive();
-      PredictedTile cached = memory.get(key);
-      if (cached != null) {
-        return cached;
+    while (true) {
+      CompletableFuture<PredictedTile> future;
+      boolean owner;
+      synchronized (this) {
+        checkActive();
+        PredictedTile cached = memory.get(key);
+        if (cached != null) {
+          return cached;
+        }
+        future = pending.get(key);
+        owner = future == null;
+        if (owner) {
+          future = new CompletableFuture<>();
+          pending.put(key, future);
+        }
       }
-      future = pending.get(key);
-      owner = future == null;
       if (owner) {
-        future = new CompletableFuture<>();
-        pending.put(key, future);
+        return completeTile(tx, tz, completedRows, key, future);
       }
-    }
-    if (!owner) {
       try {
         return future.get();
+      } catch (CancellationException cancelled) {
+        checkActive();
       } catch (InterruptedException interrupted) {
         Thread.currentThread().interrupt();
         throw new CancellationException("Terrain prediction interrupted");
       } catch (ExecutionException failure) {
-        throw new java.util.concurrent.CompletionException(failure.getCause());
+        throw new CompletionException(failure.getCause());
       }
     }
+  }
+
+  private PredictedTile completeTile(int tx, int tz, IntConsumer completedRows,
+      long key, CompletableFuture<PredictedTile> future) {
     try {
       permits.acquire();
       try {
         checkActive();
-        PredictedTile result = loadOrPredict(tx, tz);
+        PredictedTile result = loadOrPredict(tx, tz, completedRows);
         synchronized (this) {
           checkActive();
           memory.put(key, result);
@@ -232,10 +286,10 @@ final class PredictionStore implements AutoCloseable {
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       CancellationException cancelled = new CancellationException("Terrain prediction interrupted");
-      future.completeExceptionally(cancelled);
+      failTile(key, future, cancelled);
       throw cancelled;
     } catch (RuntimeException | Error failure) {
-      future.completeExceptionally(failure);
+      failTile(key, future, failure);
       throw failure;
     } finally {
       synchronized (this) {
@@ -244,7 +298,13 @@ final class PredictionStore implements AutoCloseable {
     }
   }
 
-  private PredictedTile loadOrPredict(int tx, int tz) {
+  private synchronized void failTile(
+      long key, CompletableFuture<PredictedTile> future, Throwable failure) {
+    pending.remove(key, future);
+    future.completeExceptionally(failure);
+  }
+
+  private PredictedTile loadOrPredict(int tx, int tz, IntConsumer completedRows) {
     Path file = directory.resolve(Integer.toString(tx)).resolve(tz + ".rwt");
     try {
       return PredictedTile.load(file, fingerprint, tx, tz, biomeCount);
@@ -255,7 +315,10 @@ final class PredictionStore implements AutoCloseable {
       }
       LoggerFactory.getLogger("roadweaver").warn("重新生成损坏的预测瓦片 {}", file, invalid);
     }
-    PredictedTile result = generator.predict(tx, tz);
+    PredictedTile result = generator.predict(tx, tz, rows -> {
+      checkActive();
+      completedRows.accept(rows);
+    });
     checkActive();
     try {
       result.save(file, fingerprint, tx, tz);
@@ -263,6 +326,7 @@ final class PredictionStore implements AutoCloseable {
       throw new UncheckedIOException(failure);
     }
     synchronized (this) {
+      checkActive();
       available.put(key(tx, tz), coverageVersion.incrementAndGet());
     }
     return result;
@@ -284,3 +348,4 @@ final class PredictionStore implements AutoCloseable {
     }
   }
 }
+

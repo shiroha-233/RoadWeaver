@@ -46,7 +46,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import net.shiroha233.roadweaver.terrain.prediction.SeedTerrainService;
 import net.shiroha233.roadweaver.util.PlanningUtils;
 
 /**
@@ -461,7 +460,7 @@ public final class RoadPlanningService {
         incoming.replaceAll(connection -> connection.withSettings(plan.settings()));
         if (plan.settings().predicted()) {
             if (dynamicSeed && !incoming.isEmpty()) {
-                prepareDynamicSeedTerrain(level, plan);
+                SeedRoadPlanning.prepareMissing(level, plan);
             }
             return SeedRoadPlanning.search(level, plan, incoming, initial);
         }
@@ -470,19 +469,6 @@ public final class RoadPlanningService {
             throw new CancellationException("road planning session ended");
         }
         return incoming;
-    }
-
-    private static void prepareDynamicSeedTerrain(ServerLevel level, RegionPlan plan) {
-        var seed = SeedTerrainService.forLevel(level);
-        int minX = plan.minX(), minZ = plan.minZ(), maxX = plan.maxX(), maxZ = plan.maxZ();
-        if (!seed.hasMissingTerrain(minX, minZ, maxX, maxZ)) return;
-        var activity = beginDynamicPlanningSampling(level, minX, minZ, maxX, maxZ,
-                TerrainSamplingMode.SEED_PREDICTION);
-        try {
-            seed.prepareMissing(minX, minZ, maxX, maxZ).join();
-        } finally {
-            finishDynamicPlanningSampling(level, activity);
-        }
     }
 
     private static CompletableFuture<Void> publishIncomingConnections(ServerLevel level, long epoch,
@@ -651,3 +637,4 @@ public final class RoadPlanningService {
     }
 
 }
+

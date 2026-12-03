@@ -4,6 +4,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import net.minecraft.server.level.ServerLevel;
 import net.shiroha233.roadweaver.config.sub.TerrainSamplingMode;
 import net.shiroha233.roadweaver.core.model.ConnectionStatus;
@@ -23,14 +26,61 @@ public final class SeedRoadPlanning {
       InitialGenerationProgressTracker.enterStage(InitialGenerationStage.SEED_SAMPLING,
           "predicting_seed_terrain");
       InitialGenerationProgressTracker.setExactSamplingPlan(columns, "predicting_seed_terrain");
-      InitialGenerationProgressTracker.setBackend("CPU", "", "");
     }
     var service = SeedTerrainService.forLevel(level);
-    service.prepare(plan.minX(), plan.minZ(), plan.maxX(), plan.maxZ(), count -> {
+    if (initial) {
+      String device = service.deviceName();
+      String backend = service.requestsOpenCl()
+          ? InitialGenerationProgressTracker.OPENCL_PREPARING : "CPU";
+      InitialGenerationProgressTracker.setBackend(device.isEmpty() ? backend : "OpenCL",
+          device.isEmpty() ? "-" : device, "");
+    }
+    var prepared = service.prepare(plan.minX(), plan.minZ(), plan.maxX(), plan.maxZ(), count -> {
       if (initial) {
-        InitialGenerationProgressTracker.recordExactSampleBatch((int) count, 0, "CPU", "");
+        String device = service.deviceName();
+        InitialGenerationProgressTracker.recordExactSampleBatch(
+            (int) count, 0, device.isEmpty() ? "CPU" : "OpenCL",
+            device.isEmpty() ? "-" : device);
       }
-    }).join();
+    });
+    awaitTerrain(prepared);
+    recordBackend(level, service);
+  }
+
+  /** 进入世界后的规划只采样本次需要且尚未缓存的瓦片。 */
+  public static void prepareMissing(ServerLevel level, RegionPlan plan) {
+    var service = SeedTerrainService.forLevel(level);
+    int minX = plan.minX();
+    int minZ = plan.minZ();
+    int maxX = plan.maxX();
+    int maxZ = plan.maxZ();
+    if (!service.hasMissingTerrain(minX, minZ, maxX, maxZ)) {
+      return;
+    }
+    var bounds = new AutomaticPlanningSamplingBounds(minX, minZ, maxX, maxZ);
+    try (var activity = AutomaticPlanningSamplingActivities.begin(level, bounds)) {
+      awaitTerrain(service.prepareMissing(minX, minZ, maxX, maxZ));
+      recordBackend(level, service);
+    }
+  }
+
+  private static void recordBackend(ServerLevel level, SeedTerrainService service) {
+    var session = TerrainSamplingSessions.forMode(level, TerrainSamplingMode.SEED_PREDICTION);
+    String device = service.deviceName();
+    session.recordBackend(device.isEmpty() ? "CPU" : "OpenCL",
+        device.isEmpty() ? "CPU" : device);
+  }
+
+  private static void awaitTerrain(CompletableFuture<Void> prepared) {
+    try {
+      prepared.get();
+    } catch (InterruptedException interrupted) {
+      prepared.cancel(true);
+      Thread.currentThread().interrupt();
+      throw new CancellationException("Seed terrain sampling interrupted");
+    } catch (ExecutionException failure) {
+      throw new CompletionException(failure.getCause());
+    }
   }
 
   public static List<StructureConnection> search(ServerLevel level, RegionPlan plan,
@@ -72,3 +122,4 @@ public final class SeedRoadPlanning {
 
   private SeedRoadPlanning() {}
 }
+

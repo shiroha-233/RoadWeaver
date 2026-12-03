@@ -15,6 +15,7 @@ import net.shiroha233.roadweaver.config.sub.TerrainSamplingMode;
 import net.shiroha233.roadweaver.generation.InitialGenManager;
 import net.shiroha233.roadweaver.progress.InitialGenerationProgressSnapshot;
 import net.shiroha233.roadweaver.progress.InitialGenerationStage;
+import net.shiroha233.roadweaver.progress.InitialGenerationProgressTracker;
 import net.shiroha233.roadweaver.planning.pipeline.TerrainSamplingSessionSnapshot;
 import net.shiroha233.roadweaver.planning.pipeline.TerrainSamplingSessions;
 
@@ -75,7 +76,8 @@ public final class LoadingGenerationOverlayRenderer {
 
         Component title = Component.translatable("gui.roadweaver.initgen.title");
         Component percent = Component.literal(snapshot.overallPercent() + "%");
-        Component stage = Component.translatable(snapshot.stageLabel());
+        Component stage = Component.translatable(openClPreparing(snapshot)
+            ? "gui.roadweaver.initgen.stage.seed_opencl_preparing" : snapshot.stageLabel());
         List<DebugLine> debugLines = debugRequested(config) ? buildDebugLines(mc, config, snapshot) : List.of();
 
         int lineHeight = font.lineHeight;
@@ -155,7 +157,9 @@ public final class LoadingGenerationOverlayRenderer {
                 samplingModeLabel(session.configuredMode()),
                 samplingModeLabel(session.effectiveMode()))));
         lines.add(muted(Component.translatable("gui.roadweaver.initgen.device",
-                printable(snapshot.backend()),
+                openClPreparing(snapshot)
+                    ? Component.translatable("gui.roadweaver.initgen.seed_opencl_preparing")
+                    : printable(snapshot.backend()),
                 printableDevice(snapshot),
                 printable(snapshot.devicePreference()))));
 
@@ -286,11 +290,19 @@ public final class LoadingGenerationOverlayRenderer {
     }
 
     private static String printableDevice(InitialGenerationProgressSnapshot snapshot) {
+        if (openClPreparing(snapshot)) {
+            return "-";
+        }
         String deviceName = printable(snapshot.deviceName());
         if (!"-".equals(deviceName)) {
             return deviceName;
         }
         return printable(snapshot.backend());
+    }
+
+    private static boolean openClPreparing(InitialGenerationProgressSnapshot snapshot) {
+        return snapshot.stage() == InitialGenerationStage.SEED_SAMPLING
+            && InitialGenerationProgressTracker.OPENCL_PREPARING.equals(snapshot.backend());
     }
 
     private static String exactSamplingEta(InitialGenerationProgressSnapshot snapshot) {
@@ -316,3 +328,4 @@ public final class LoadingGenerationOverlayRenderer {
     private record DebugLine(Component text, int color) {
     }
 }
+

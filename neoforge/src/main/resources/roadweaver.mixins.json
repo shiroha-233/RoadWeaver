@@ -8,6 +8,7 @@
     "atlas.PlayerChunkSenderMixin",
     "atlas.ServerChunkCacheMixin",
     "atlas.ServerLevelUnloadMixin",
+    "terrain.NoiseBasedAquiferMixin",
     "neoforge.MinecraftServerMixin",
     "neoforge.TreeFeatureMixin",
     "neoforge.HugeMushroomFeatureMixin",
@@ -34,3 +35,4 @@
     "defaultRequire": 1
   }
 }
+

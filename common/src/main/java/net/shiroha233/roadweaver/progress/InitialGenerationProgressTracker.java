@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * 初始生成进度状态总线。
  */
 public final class InitialGenerationProgressTracker {
+    public static final String OPENCL_PREPARING = "OpenCL preparing";
     private InitialGenerationProgressTracker() {}
 
     private static final AtomicReference<InitialGenerationStage> STAGE = new AtomicReference<>(InitialGenerationStage.FINISHED);
@@ -333,3 +334,4 @@ public final class InitialGenerationProgressTracker {
         return value == null ? "" : value;
     }
 }
+
