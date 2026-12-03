@@ -9,6 +9,7 @@
     "atlas.ServerChunkCacheMixin",
     "atlas.ServerLevelUnloadMixin",
     "terrain.NoiseBasedAquiferMixin",
+    "terrain.NoiseGeneratorFluidAccessorMixin",
     "neoforge.MinecraftServerMixin",
     "neoforge.TreeFeatureMixin",
     "neoforge.HugeMushroomFeatureMixin",

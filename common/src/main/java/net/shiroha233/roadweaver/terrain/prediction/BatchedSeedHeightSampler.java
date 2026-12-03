@@ -16,6 +16,7 @@ import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+import net.minecraft.tags.FluidTags;
 
 /**
  * 用原版噪声和含水层采样地面。批次沿含水层的偏移网格对齐，使计算范围与逐柱查询一致。
@@ -26,6 +27,7 @@ final class BatchedSeedHeightSampler {
   static final int LAVA_LEVEL = -54;
   static final Predicate<BlockState> OCEAN_FLOOR =
       Heightmap.Types.OCEAN_FLOOR_WG.isOpaque();
+  private static final Predicate<BlockState> SURFACE = Heightmap.Types.WORLD_SURFACE_WG.isOpaque();
 
   private final RandomState random;
   private final NoiseGeneratorSettings settings;
@@ -37,18 +39,25 @@ final class BatchedSeedHeightSampler {
 
   BatchedSeedHeightSampler(RandomState random, NoiseGeneratorSettings settings,
       NoiseSettings bounds, int worldBottom) {
+    this(random, settings, bounds, worldBottom, fluidPicker(settings));
+  }
+
+  BatchedSeedHeightSampler(RandomState random, NoiseGeneratorSettings settings,
+      NoiseSettings bounds, int worldBottom, Aquifer.FluidPicker fluids) {
     this.random = random;
     this.settings = settings;
     this.bounds = bounds;
     this.worldBottom = worldBottom;
     gridOffset = settings.aquifers().isPresent() ? AQUIFER_GRID_OFFSET : 0;
     density = settings.noiseRouter().finalDensity();
-    fluids = fluidPicker(settings);
+    this.fluids = fluids;
   }
 
-  void fill(int originX, int originZ, int[] heights, IntConsumer completedRows) {
+  void fill(int originX, int originZ, int[] heights, int[] surfaces, boolean[] water,
+      IntConsumer completedRows) {
     if (bounds.height() <= 0) {
       Arrays.fill(heights, worldBottom);
+      Arrays.fill(surfaces, worldBottom);
       completedRows.accept(PredictedTile.SIZE);
       return;
     }
@@ -56,19 +65,20 @@ final class BatchedSeedHeightSampler {
     for (int row = 0; row < size; ) {
       int z = originZ + row;
       int depth = Math.min(size - row, remainingInCell(z));
-      sampleBand(originX, z, depth, heights, row * size);
+      sampleBand(originX, z, depth, heights, surfaces, water, row * size);
       row += depth;
       completedRows.accept(row);
     }
   }
 
-  private void sampleBand(int originX, int z, int depth, int[] heights, int offset) {
+  private void sampleBand(int originX, int z, int depth, int[] heights, int[] surfaces,
+      boolean[] water, int offset) {
     for (int col = 0; col < PredictedTile.SIZE; ) {
       SeedTerrainPredictor.checkInterrupted();
       int x = originX + col;
       int width = Math.min(PredictedTile.SIZE - col, remainingInCell(x));
       var volume = new DensityVolume(width, bounds.height(), depth, x, bounds.minY(), z);
-      sample(volume, heights, offset + col);
+      sample(volume, heights, surfaces, water, offset + col);
       col += width;
     }
   }
@@ -81,7 +91,8 @@ final class BatchedSeedHeightSampler {
     return GRID_SIZE - Math.floorMod(coordinate - offset, GRID_SIZE);
   }
 
-  private void sample(DensityVolume volume, int[] heights, int offset) {
+  private void sample(DensityVolume volume, int[] heights, int[] surfaces, boolean[] water,
+      int offset) {
     try (var chunk = new NoiseChunk(random, null, settings, fluids, Blender.empty(), volume);
         var values = chunk.cachingSamplers().get(density).sampleVolume(volume)) {
       var aquifer = chunk.aquifer();
@@ -92,16 +103,23 @@ final class BatchedSeedHeightSampler {
         for (int x = 0; x < volume.sizeX(); x++) {
           int blockX = volume.blockX(x);
           int floor = worldBottom;
+          int top = worldBottom;
           for (int y = volume.sizeY() - 1; y >= 0; y--) {
             int blockY = volume.blockY(y);
             float value = values.get(volume.indexUnchecked(x, y, z));
             BlockState substance = aquifer.computeSubstance(blockX, blockY, blockZ, value);
-            if (OCEAN_FLOOR.test(substance == null ? defaultBlock : substance)) {
+            BlockState state = substance == null ? defaultBlock : substance;
+            if (top == worldBottom && SURFACE.test(state)) {
+              top = blockY + 1;
+              water[index + x] = state.getFluidState().is(FluidTags.WATER);
+            }
+            if (OCEAN_FLOOR.test(state)) {
               floor = blockY + 1;
               break;
             }
           }
           heights[index + x] = floor;
+          surfaces[index + x] = top;
         }
       }
     }

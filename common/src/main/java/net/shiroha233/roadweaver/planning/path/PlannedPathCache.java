@@ -49,8 +49,8 @@ public final class PlannedPathCache {
                                 Map<StructureConnection, List<BlockPos>> paths) {
         if (level == null || effectiveMode == null || config == null || paths == null || paths.isEmpty()) return;
         String computedFingerprint = fingerprintOrNull(level, effectiveMode, config);
-        boolean persistent = computedFingerprint != null;
-        String fingerprint = persistent ? computedFingerprint : "";
+        boolean persistent = persistent(level, effectiveMode, computedFingerprint);
+        String fingerprint = computedFingerprint == null ? "" : computedFingerprint;
         PlannedPathStore store = persistent ? store(level) : null;
 
         for (Map.Entry<StructureConnection, List<BlockPos>> item : paths.entrySet()) {
@@ -77,8 +77,8 @@ public final class PlannedPathCache {
         if (level == null || connection == null || effectiveMode == null || config == null) return Optional.empty();
         PlannedPathKey key = PlannedPathKey.of(connection);
         String computedFingerprint = fingerprintOrNull(level, effectiveMode, config);
-        boolean persistent = computedFingerprint != null;
-        String fingerprint = persistent ? computedFingerprint : "";
+        boolean persistent = persistent(level, effectiveMode, computedFingerprint);
+        String fingerprint = computedFingerprint == null ? "" : computedFingerprint;
 
         PathEntry cached = memoryGet(level, key);
         if (cached != null && cached.fingerprint().equals(fingerprint)) {
@@ -155,6 +155,12 @@ public final class PlannedPathCache {
             return STORES.computeIfAbsent(level,
                     ignored -> new FilePlannedPathStore(FileStoragePathResolver.categoryRoot(level, "planned_paths")));
         }
+    }
+
+    private static boolean persistent(ServerLevel level, TerrainSamplingMode mode,
+                                      String fingerprint) {
+        return fingerprint != null && (mode != TerrainSamplingMode.SEED_PREDICTION
+                || SeedTerrainService.hasPersistentFingerprint(level));
     }
 
     private static String fingerprintOrNull(ServerLevel level,

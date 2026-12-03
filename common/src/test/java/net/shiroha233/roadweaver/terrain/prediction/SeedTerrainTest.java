@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.google.gson.Gson;
 import com.mojang.serialization.JsonOps;
 import com.mojang.serialization.Lifecycle;
+import com.mojang.serialization.MapCodec;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryType;
 import java.nio.file.Files;
@@ -48,12 +49,18 @@ import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.repository.ServerPacksSource;
 import net.minecraft.server.packs.resources.MultiPackResourceManager;
 import net.minecraft.tags.TagLoader;
+import net.minecraft.util.Interval;
 import net.minecraft.world.level.LevelHeightAccessor;
+import net.minecraft.world.level.NoiseColumn;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.biome.FixedBiomeSource;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSource;
 import net.minecraft.world.level.biome.MultiNoiseBiomeSourceParameterLists;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.FlatLevelSource;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.NoiseRouter;
@@ -64,8 +71,10 @@ import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunctions;
 import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+import net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.densityfunction.TilingMode;
+import net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings;
 import net.minecraft.world.level.levelgen.synth.BlendedNoise;
 import net.shiroha233.roadweaver.config.ModConfig;
 import net.shiroha233.roadweaver.config.RoadTaskSettings;
@@ -87,6 +96,75 @@ import org.junit.jupiter.api.io.TempDir;
 /** 验证预测缓存、任务快照及固定种子的整区成本和误差。 */
 class SeedTerrainTest {
   private static HolderLookup.Provider registries;
+
+  @Test
+  void positiveDensityCapPreservesRareCrossingsAcrossMultipleGrids() {
+    var slope = DensityFunctions.yClampedGradient(-16, 16, 1.25F, -1.25F);
+    var land = DensityFunctions.interpolated(slope, 4, 8).squeeze();
+    var x = DensityFunctions.gradient(Direction.Axis.X, TilingMode.CLAMP_TO_EDGE,
+        -258, -253, 0, 1);
+    var branches = DensityFunctions.interpolated(x, 2, 4);
+    var delta = DensityFunctions.min(DensityFunctions.constant(0.0002F), branches);
+    var world = testWorld(land.add(delta), false);
+    try (var predictor = world.predictor()) {
+      assertTrue(predictor.usesBoundedSampling());
+      for (int tileX : new int[] {-2, -1}) {
+        var tile = predictor.predict(tileX, -1);
+        for (int z = -256; z < -240; z++) {
+          for (int bx = Math.max(tileX * 256, -260); bx < Math.min((tileX + 1) * 256, -250); bx++) {
+            assertEquals(world.floorAt(bx, z), tile.ground(bx, z));
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void customGeneratorPreservesElevatedWaterAndDryColumnsAfterRestart(@TempDir Path dir)
+      throws Exception {
+    var settings = FlatLevelGeneratorSettings.getDefault(
+        registries.lookupOrThrow(Registries.BIOME),
+        registries.lookupOrThrow(Registries.STRUCTURE_SET),
+        registries.lookupOrThrow(Registries.PLACED_FEATURE));
+    var biome = Holder.direct(registries.lookupOrThrow(Registries.BIOME)
+        .getOrThrow(Biomes.PLAINS).value());
+    var source = new FixedBiomeSource(biome);
+    var generator = new FlatLevelSource(settings) {
+      @Override
+      public BiomeSource getBiomeSource() {
+        return source;
+      }
+
+      @Override
+      public int getBaseHeight(int x, int z, Heightmap.Types type, LevelHeightAccessor height,
+          RandomState random) {
+        return type == Heightmap.Types.WORLD_SURFACE_WG && x % 2 == 0 ? 87 : 80;
+      }
+
+      @Override
+      public NoiseColumn getBaseColumn(int x, int z, LevelHeightAccessor height,
+          RandomState random) {
+        return new NoiseColumn(x % 2 == 0 ? 86 : 79, new BlockState[] {
+            x % 2 == 0 ? Blocks.WATER.defaultBlockState() : Blocks.STONE.defaultBlockState()
+        });
+      }
+    };
+    var world = vanillaWorld();
+    try (var predictor = new SeedTerrainPredictor(
+        generator, world.random(), world.height(), () -> false, null)) {
+      assertEquals(List.of(biome), predictor.palette);
+      var tile = predictor.predict(-1, 0);
+      Path path = dir.resolve("explicit.rwt");
+      tile.save(path, "native", -1, 0);
+      var loaded = PredictedTile.load(path, "native", -1, 0, predictor.palette.size());
+      for (int x = -256; x < 0; x++) {
+        assertEquals(80, loaded.ground(x, 0));
+        assertEquals(x % 2 == 0 ? 87 : 80, loaded.surface(x, 0, predictor.sea, false));
+        assertEquals(x % 2 == 0, loaded.wet(x, 0, predictor.sea, false));
+        assertEquals(0, loaded.biome(x, 0));
+      }
+    }
+  }
 
   @BeforeAll
   static void bootstrap() {
@@ -110,6 +188,52 @@ class SeedTerrainTest {
   }
 
   @Test
+  void opaqueDensityStaysOnTheNativeSamplerInsideABoundedGraph() {
+    var slope = DensityFunctions.yClampedGradient(-16, 16, 2, -1);
+    var land = DensityFunctions.interpolated(slope, 4, 4);
+    var x = DensityFunctions.gradient(Direction.Axis.X, TilingMode.CLAMP_TO_EDGE, -5, 5, -5, 5);
+    var mask = DensityFunctions.rangeChoice(x, -2, 0,
+        DensityFunctions.constant(-1), DensityFunctions.constant(1));
+    var world = testWorld(DensityFunctions.min(land, new OpaqueDensity(mask)), true);
+    try (var predictor = world.predictor()) {
+      assertTrue(predictor.usesBoundedSampling());
+      var tile = predictor.predict(-1, -1);
+      for (int bz = -8; bz < 0; bz++) {
+        for (int bx = -8; bx < 0; bx++) {
+          assertEquals(world.floorAt(bx, bz), tile.ground(bx, bz));
+        }
+      }
+    }
+  }
+
+  private record OpaqueDensity(DensityFunction delegate) implements DensityFunction {
+    @Override
+    public DensitySampler compileSampler(CompileContext context) {
+      return delegate.compileSampler(context);
+    }
+
+    @Override
+    public DensityFunction rewriteChildren(DfRewriteRule rule) {
+      return new OpaqueDensity(rule.rewrite(delegate));
+    }
+
+    @Override
+    public Interval range() {
+      return Interval.of(-1, 1);
+    }
+
+    @Override
+    public int domainAxes() {
+      return delegate.domainAxes();
+    }
+
+    @Override
+    public MapCodec<? extends DensityFunction> codec() {
+      throw new UnsupportedOperationException();
+    }
+  }
+
+  @Test
   void aSingleGridBehindASignPreservingClampUsesTheLattice() {
     var slope = DensityFunctions.yClampedGradient(-16, 16, 20.25f, -11.75f);
     var density = DensityFunctions.interpolated(slope, 6, 10).clamp(-1, 1);
@@ -119,6 +243,23 @@ class SeedTerrainTest {
     assertEquals(6, grid.width());
     assertEquals(10, grid.height());
     assertEquals(5, world.predictor().predict(-1, 0).ground(-1, 127));
+  }
+
+  @Test
+  void singleGridChecksForDisconnectedSolidLayers() {
+    var ground = DensityFunctions.yClampedGradient(-16, -8, 2, -2);
+    var rise = DensityFunctions.yClampedGradient(0, 8, -2, 2);
+    var fall = DensityFunctions.yClampedGradient(8, 16, 2, -2);
+    var grid = DensityFunctions.interpolated(
+        DensityFunctions.max(ground, DensityFunctions.min(rise, fall)), 4, 4);
+    var world = testWorld(grid, false);
+    assertNull(SurfaceDensity.compileExact(grid, world.random()));
+    try (var predictor = world.predictor()) {
+      assertTrue(predictor.usesBoundedSampling());
+      var tile = predictor.predict(-1, 0);
+      assertEquals(world.floorAt(-1, 127), tile.ground(-1, 127));
+      assertTrue(tile.ground(-1, 127) > 8);
+    }
   }
 
   @Test
@@ -188,6 +329,26 @@ class SeedTerrainTest {
           for (int bx = Math.max(-260, tx * 256); bx < Math.min(-250, (tx + 1) * 256); bx++) {
             assertEquals(world.floorAt(bx, z), tile.ground(bx, z), bx + ", " + z);
           }
+        }
+      }
+    }
+  }
+
+  @Test
+  void boundsMaximumAcrossIndependentLattices() {
+    var ground = DensityFunctions.interpolated(
+        DensityFunctions.yClampedGradient(-16, 0, 2, -2), 4, 8);
+    var rise = DensityFunctions.yClampedGradient(-8, -4, -2, 2);
+    var fall = DensityFunctions.yClampedGradient(-4, 4, 2, -2);
+    var island = DensityFunctions.interpolated(DensityFunctions.min(rise, fall), 6, 10);
+    var world = testWorld(DensityFunctions.max(ground, island), true);
+    try (var predictor = world.predictor()) {
+      assertTrue(predictor.usesBoundedSampling());
+      var west = predictor.predict(-2, -1);
+      var east = predictor.predict(-1, -1);
+      for (int z : List.of(-256, -252, -1)) {
+        for (int x = -260; x <= -250; x++) {
+          assertEquals(world.floorAt(x, z), (x < -256 ? west : east).ground(x, z));
         }
       }
     }
@@ -332,14 +493,16 @@ class SeedTerrainTest {
         DensityFunctions.add(y, DensityFunctions.add(x, z)), 6, 10);
     var mask = new DensityFunctions.HolderHolder(noodle);
 
-    var terrainFirst = predictTerrain(DensityFunctions.min(cells, mask), -1, -1);
-    var maskFirst = predictTerrain(DensityFunctions.min(mask, cells), -1, -1);
-    for (var tile : List.of(terrainFirst, maskFirst)) {
-      assertEquals(-16, tile.ground(-256, -256));
-      assertEquals(-12, tile.ground(-1, -256));
-      assertEquals(-2, tile.ground(-256, -1));
-      assertEquals(13, tile.ground(-1, -50));
-      assertEquals(16, tile.ground(-1, -1));
+    for (var graph : List.of(DensityFunctions.min(cells, mask), DensityFunctions.min(mask, cells))) {
+      var world = testWorld(graph, false);
+      try (var predictor = world.predictor()) {
+        var tile = predictor.predict(-1, -1);
+        for (int x0 : List.of(-256, -1)) {
+          for (int z0 : List.of(-256, -50, -1)) {
+            assertEquals(world.floorAt(x0, z0), tile.ground(x0, z0));
+          }
+        }
+      }
     }
   }
 
@@ -720,7 +883,12 @@ class SeedTerrainTest {
     try (var store = new PredictionStore(dir, "atlas", 1, (x, z, rows) -> {
       throw new AssertionError("Map reads cannot run the predictor");
     }, 1)) {
+      store.indexExistingTiles();
+      assertTrue(store.hasTile(-1, -1));
+      long indexedVersion = store.coverageVersion();
       assertNull(store.readExisting(-1, -1));
+      assertTrue(store.hasMissingTile(-1, -1, -1, -1));
+      assertTrue(store.coverageVersion() > indexedVersion);
       assertNull(store.readExisting(0, 0));
       assertEquals(3, Files.size(broken));
     }

@@ -23,8 +23,10 @@ final class DensityCeiling {
 
   private final List<Bounds> nodes = new ArrayList<>();
   private final int root;
+  private final float maximum;
 
-  DensityCeiling(DensityFunction density) {
+  DensityCeiling(DensityFunction density, float maximum) {
+    this.maximum = maximum;
     root = compile(density, new IdentityHashMap<>());
   }
 
@@ -135,7 +137,11 @@ final class DensityCeiling {
   }
 
   static boolean strictlyNegative(float min, float max) {
-    return Float.isFinite(min) && max < -INTERPOLATION_ULPS * Math.ulp(min);
+    return below(min, max, 0);
+  }
+
+  static boolean below(float min, float max, float maximum) {
+    return Float.isFinite(min) && max < maximum - INTERPOLATION_ULPS * Math.ulp(min);
   }
 
   private static Interval merge(Interval a, Interval b) {
@@ -245,7 +251,7 @@ final class DensityCeiling {
       this.band = band;
       Arrays.fill(memo, null);
       Interval range = get(root);
-      return strictlyNegative(range.min(), range.max());
+      return below(range.min(), range.max(), maximum);
     }
 
     private Interval get(int index) {

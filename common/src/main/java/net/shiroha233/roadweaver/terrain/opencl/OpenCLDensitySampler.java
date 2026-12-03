@@ -69,6 +69,11 @@ final class OpenCLDensitySampler implements AutoCloseable {
   }
 
   synchronized float[] sampleGrid(OpenCLRuntime runtime, DensityVolume grid, DensityVolume tile) {
+    return sampleGrid(runtime, grid, tile, null);
+  }
+
+  synchronized float[] sampleGrid(
+      OpenCLRuntime runtime, DensityVolume grid, DensityVolume tile, int[] cpuColumns) {
     if (closed) {
       throw new IllegalStateException("Density program is closed");
     }
@@ -99,6 +104,9 @@ final class OpenCLDensitySampler implements AutoCloseable {
       if (seedGrid.partitioned()) {
         int columns = grid.sizeX() * grid.sizeZ() * seedGrid.columns();
         var horizontal = program.columns(columns);
+        if (cpuColumns != null) {
+          session.writeInts(horizontal, cpuColumns);
+        }
         if (columns > 0) {
           session.enqueue("columns", List.of(program.geometry, horizontal,
               program.permutations, program.offsets), columns).close();

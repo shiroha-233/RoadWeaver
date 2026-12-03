@@ -8,16 +8,24 @@ import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 import java.util.function.Supplier;
+import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
 import net.minecraft.core.QuartPos;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.LevelHeightAccessor;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.biome.BiomeSource;
+import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.levelgen.Aquifer;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.DensityBufferPool;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
+import net.shiroha233.roadweaver.api.SeedTerrainExtensions.ColumnProvider;
+import net.shiroha233.roadweaver.mixin.terrain.NoiseGeneratorFluidAccessorMixin;
 
 /** 将世界自己的噪声和群系解析为道路与地图共享的逐柱地形。 */
 final class SeedTerrainPredictor implements AutoCloseable {
@@ -30,8 +38,10 @@ final class SeedTerrainPredictor implements AutoCloseable {
   private final BiomeSource biomeSource;
   private final SurfaceDensity density;
   private final BatchedSeedHeightSampler batchedHeights;
+  private final NativeSeedColumns nativeColumns;
   private final BoundedSeedHeightSampler cpuHeights;
   private final BooleanSupplier useGpu;
+  private final SeedGpuWait gpuWait;
   private final int minY;
   private final int maxY;
   private Supplier<BoundedSeedHeightSampler> createGpuHeights;
@@ -46,27 +56,58 @@ final class SeedTerrainPredictor implements AutoCloseable {
 
   SeedTerrainPredictor(NoiseBasedChunkGenerator generator, RandomState random,
       LevelHeightAccessor worldHeight, BooleanSupplier useGpu) {
+    this(generator, random, worldHeight, useGpu, null);
+  }
+
+  SeedTerrainPredictor(ChunkGenerator generator, RandomState random,
+      LevelHeightAccessor worldHeight, BooleanSupplier useGpu, ColumnProvider provider) {
     this.random = random;
     this.useGpu = useGpu;
+    gpuWait = worldHeight instanceof ServerLevel ? new SeedGpuWait() : null;
     biomeSource = generator.getBiomeSource();
-    var settings = generator.generatorSettings().value();
-    var bounds = settings.noiseSettings().clampToHeightAccessor(worldHeight);
-    int bottom = worldHeight.getMinY();
-    minY = bounds.minY();
-    maxY = minY + bounds.height();
-    sea = settings.seaLevel();
-    hasFluid = !settings.defaultFluid().getFluidState().isEmpty();
-    density = bounds.height() > 0
-        ? SurfaceDensity.compile(settings.noiseRouter().finalDensity(), random) : null;
-    cpuHeights = density == null
-        ? BoundedSeedHeightSampler.create(random, settings, bounds, bottom, false) : null;
-    createGpuHeights = cpuHeights == null ? null
-        : () -> BoundedSeedHeightSampler.create(random, settings, bounds, bottom, true);
-    createGpuDensity = density == null ? null : () -> density.openGpu(random);
-    batchedHeights = density == null && cpuHeights == null
-        ? new BatchedSeedHeightSampler(random, settings, bounds, bottom) : null;
+    sea = generator.getSeaLevel();
+    var noise = provider == null && generator instanceof NoiseBasedChunkGenerator candidate
+        ? candidate : null;
+    var picker = noise == null ? null : fluidPicker(noise);
+    if (noise != null && isVanillaPicker(noise, picker)) {
+      var settings = noise.generatorSettings().value();
+      var bounds = settings.noiseSettings().clampToHeightAccessor(worldHeight);
+      int bottom = worldHeight.getMinY();
+      minY = bounds.minY();
+      maxY = minY + bounds.height();
+      hasFluid = !settings.defaultFluid().getFluidState().isEmpty();
+      var graph = SeedDensitySupport.normalize(settings.noiseRouter().finalDensity(), random);
+      boolean compactFluid = settings.aquifers().isEmpty()
+          && sea > Math.max(minY, BatchedSeedHeightSampler.LAVA_LEVEL) && sea <= maxY
+          && settings.defaultFluid().getFluidState().is(FluidTags.WATER)
+          && settings.defaultBlock().getFluidState().isEmpty()
+          && BatchedSeedHeightSampler.OCEAN_FLOOR.test(settings.defaultBlock())
+          && !BatchedSeedHeightSampler.OCEAN_FLOOR.test(settings.defaultFluid())
+          && !SharedConstants.DEBUG_DISABLE_FLUID_GENERATION;
+      density = compactFluid ? SurfaceDensity.compileExact(graph, random) : null;
+      cpuHeights = density == null
+          ? BoundedSeedHeightSampler.create(random, settings, bounds, bottom, false,
+              graph, picker) : null;
+      createGpuHeights = cpuHeights == null ? null
+          : () -> BoundedSeedHeightSampler.create(random, settings, bounds, bottom, true,
+              graph, picker);
+      createGpuDensity = density == null ? null : () -> density.openGpu(random);
+      batchedHeights = density == null && cpuHeights == null
+          ? new BatchedSeedHeightSampler(random, settings, bounds, bottom, picker) : null;
+      nativeColumns = null;
+    } else {
+      minY = worldHeight.getMinY();
+      maxY = worldHeight.getMaxY() + 1;
+      hasFluid = false;
+      density = null;
+      cpuHeights = null;
+      batchedHeights = null;
+      nativeColumns = new NativeSeedColumns(generator, random, worldHeight, provider);
+    }
     palette = biomeSource.possibleBiomes().stream()
-        .sorted(Comparator.comparing(holder -> holder.unwrapKey().orElseThrow().identifier()))
+        .sorted(Comparator.comparing(holder -> holder.unwrapKey()
+            .map(key -> key.identifier()).orElse(null), Comparator.<Identifier>nullsLast(
+                Comparator.naturalOrder())))
         .toList();
     biomeIds.defaultReturnValue(-1);
     for (int i = 0; i < palette.size(); i++) {
@@ -74,28 +115,59 @@ final class SeedTerrainPredictor implements AutoCloseable {
     }
   }
 
+  static Aquifer.FluidPicker fluidPicker(NoiseBasedChunkGenerator noise) {
+    return (Object) noise instanceof NoiseGeneratorFluidAccessorMixin access
+        ? access.roadweaver$fluidPicker().get()
+        : BatchedSeedHeightSampler.fluidPicker(noise.generatorSettings().value());
+  }
+
+  static boolean isVanillaPicker(NoiseBasedChunkGenerator noise, Aquifer.FluidPicker picker) {
+    if (!((Object) noise instanceof NoiseGeneratorFluidAccessorMixin)) {
+      return true;
+    }
+    Class<?> type = picker.getClass();
+    return type.getNestHost() == NoiseBasedChunkGenerator.class
+        && type == NoiseGeneratorFluidAccessorMixin
+            .roadweaver$vanillaPicker(noise.generatorSettings().value()).getClass();
+  }
+
   PredictedTile predict(int tileX, int tileZ) {
     return predict(tileX, tileZ, rows -> {});
   }
 
   PredictedTile predict(int tileX, int tileZ, IntConsumer completedRows) {
+    long started = System.nanoTime();
     int x = tileX * PredictedTile.SIZE;
     int z = tileZ * PredictedTile.SIZE;
     var pool = new DensityBufferPool(16);
     var context = SamplerContext.builder().useBufferArena(pool).enableCaches().build();
     int[] heights = new int[PredictedTile.COLUMNS];
-    if (density != null) {
+    int[] surfaces = null;
+    boolean[] water = null;
+    if (nativeColumns != null) {
+      surfaces = new int[PredictedTile.COLUMNS];
+      water = new boolean[PredictedTile.COLUMNS];
+      nativeColumns.fill(x, z, heights, surfaces, water, completedRows);
+    } else if (density != null) {
       var gpu = useGpu.getAsBoolean() ? gpuDensityOrNull() : null;
-      new SurfaceLattice(density, context, pool, minY, maxY, sea, x, z, gpu)
+      new SurfaceLattice(density, context, pool, minY, maxY, sea, x, z, gpu, gpuWait)
           .fill(heights, completedRows);
     } else if (cpuHeights != null) {
       var sampler = useGpu.getAsBoolean() ? gpuHeightsOrCpu() : cpuHeights;
-      sampler.fill(x, z, heights, completedRows);
+      surfaces = new int[PredictedTile.COLUMNS];
+      water = new boolean[PredictedTile.COLUMNS];
+      sampler.fill(x, z, heights, surfaces, water, completedRows, gpuWait);
     } else {
-      batchedHeights.fill(x, z, heights, completedRows);
+      surfaces = new int[PredictedTile.COLUMNS];
+      water = new boolean[PredictedTile.COLUMNS];
+      batchedHeights.fill(x, z, heights, surfaces, water, completedRows);
     }
     var resolver = biomeSource.createResolver(random.createClimateSampler(context));
-    return withBiomes(x, z, heights, resolver);
+    var tile = withBiomes(x, z, heights, surfaces, water, resolver);
+    if (gpuWait != null) {
+      gpuWait.completed(System.nanoTime() - started, deviceName().isEmpty());
+    }
+    return tile;
   }
 
   String deviceName() {
@@ -112,6 +184,22 @@ final class SeedTerrainPredictor implements AutoCloseable {
 
   boolean usesBoundedSampling() {
     return cpuHeights != null;
+  }
+
+  String samplingPath() {
+    if (nativeColumns != null) {
+      return "generator";
+    }
+    if (density != null) {
+      return "lattice";
+    }
+    return cpuHeights == null ? "full_volume" : "bounded";
+  }
+
+  long skippedLayers() {
+    var gpu = gpuHeights;
+    return (gpu == null ? 0 : gpu.skippedLayers())
+        + (cpuHeights == null ? 0 : cpuHeights.skippedLayers());
   }
 
   private synchronized BoundedSeedHeightSampler gpuHeightsOrCpu() {
@@ -147,8 +235,10 @@ final class SeedTerrainPredictor implements AutoCloseable {
     }
   }
 
-  private PredictedTile withBiomes(int x, int z, int[] heights, BiomeResolver biomes) {
-    var tile = new PredictedTile();
+  private PredictedTile withBiomes(int x, int z, int[] heights, int[] surfaces,
+      boolean[] water, BiomeResolver biomes) {
+    boolean explicit = requiresExplicit(heights, surfaces, water);
+    var tile = new PredictedTile(explicit);
     int quart = QuartPos.toBlock(1);
     int[] quartHeights = new int[quart * quart];
     int[] quartBiomes = new int[quartHeights.length];
@@ -162,19 +252,39 @@ final class SeedTerrainPredictor implements AutoCloseable {
           int offset = (row + dz) * PredictedTile.SIZE + col;
           for (int dx = 0; dx < quart; dx++) {
             int floor = heights[offset + dx];
-            int surface = hasFluid ? Math.max(sea, floor) : floor;
-            int qy = QuartPos.fromBlock(surface - 1);
+            int surface = surfaces != null ? surfaces[offset + dx]
+                : hasFluid ? Math.max(sea, floor) : floor;
+            int qy = QuartPos.fromBlock(Math.max(minY, surface - 1));
             int slot = Math.floorMod(qy, quartHeights.length);
             if (quartHeights[slot] != qy) {
               quartBiomes[slot] = biomeIds.getInt(biomes.getNoiseBiome(qx, qy, qz));
               quartHeights[slot] = qy;
             }
-            tile.set(x + col + dx, z + row + dz, floor, quartBiomes[slot]);
+            if (!explicit) {
+              tile.set(x + col + dx, z + row + dz, floor, quartBiomes[slot]);
+            } else {
+              tile.set(x + col + dx, z + row + dz, floor, surface, water[offset + dx],
+                  quartBiomes[slot]);
+            }
           }
         }
       }
     }
     return tile;
+  }
+
+  private boolean requiresExplicit(int[] heights, int[] surfaces, boolean[] water) {
+    if (surfaces == null) {
+      return false;
+    }
+    for (int i = 0; i < heights.length; i++) {
+      int floor = heights[i];
+      if (surfaces[i] != (hasFluid ? Math.max(floor, sea) : floor)
+          || water[i] != (hasFluid && floor < sea)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static void checkInterrupted() {

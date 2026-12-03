@@ -1,6 +1,9 @@
 package net.shiroha233.roadweaver.terrain.opencl;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
 import net.minecraft.SharedConstants;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
@@ -18,6 +21,8 @@ public final class SeedGridGpu implements AutoCloseable {
   private final OpenCLRuntime runtime;
   private final OpenCLDensitySampler program;
   private final DensitySampler cpu;
+  private final Map<Integer, DensitySampler> cpuColumns;
+  private final int columns;
   private final float negativeTolerance;
   private final boolean hasFloors;
   private boolean compilationStarted;
@@ -25,26 +30,37 @@ public final class SeedGridGpu implements AutoCloseable {
   private volatile boolean warming;
   private volatile boolean sampled;
 
-  private SeedGridGpu(OpenCLRuntime runtime, DensityGraphCompiler.SeedGrid grid, DensitySampler cpu) {
+  private SeedGridGpu(OpenCLRuntime runtime, DensityGraphCompiler.SeedGrid grid,
+      RandomState state, DensityFunction density) {
     this.runtime = runtime;
     program = new OpenCLDensitySampler(grid);
     negativeTolerance = grid.negativeTolerance();
     hasFloors = grid.hasFloors();
-    this.cpu = cpu;
+    cpu = state.getSampler(density);
+    columns = grid.columns();
+    var inputs = new HashMap<Integer, DensitySampler>();
+    grid.cpuColumns().forEach((index, function) -> inputs.put(index, state.getSampler(function)));
+    cpuColumns = Map.copyOf(inputs);
   }
 
   /** 为指定世界的密度图创建 OpenCL 采样器。 */
   public static SeedGridGpu open(RandomState state, DensityFunction noise, boolean partitioned) {
-    return open(state, noise, partitioned, null, null);
+    return open(state, noise, partitioned, null, null, 0);
+  }
+
+  /** 编译可包含原生 CPU 列输入的插值角点程序。 */
+  public static SeedGridGpu openSeedCorners(
+      RandomState state, DensityFunction noise, float maximum) {
+    return open(state, noise, true, null, null, maximum);
   }
 
   public static SeedGridGpu open(RandomState state, DensityFunction noise,
       DensityFunction floorDensity, InterpolatedFunction shared) {
-    return open(state, noise, true, floorDensity, shared);
+    return open(state, noise, true, floorDensity, shared, 0);
   }
 
   private static SeedGridGpu open(RandomState state, DensityFunction noise, boolean partitioned,
-      DensityFunction floorDensity, InterpolatedFunction shared) {
+      DensityFunction floorDensity, InterpolatedFunction shared, float maximum) {
     if (SharedConstants.DEBUG_ENABLE_FARLANDS) {
       return null;
     }
@@ -53,8 +69,8 @@ public final class SeedGridGpu implements AutoCloseable {
       return null;
     }
     try {
-      var grid = compile(state, noise, partitioned, floorDensity, shared);
-      var sampler = new SeedGridGpu(runtime, grid, state.getSampler(noise));
+      var grid = compile(state, noise, partitioned, floorDensity, shared, maximum);
+      var sampler = new SeedGridGpu(runtime, grid, state, noise);
       if (!runtime.hasCachedProgram(grid.source())) {
         sampler.startCompilation();
       }
@@ -66,7 +82,8 @@ public final class SeedGridGpu implements AutoCloseable {
   }
 
   private static DensityGraphCompiler.SeedGrid compile(RandomState state, DensityFunction noise,
-      boolean partitioned, DensityFunction floorDensity, InterpolatedFunction shared) {
+      boolean partitioned, DensityFunction floorDensity, InterpolatedFunction shared,
+      float maximum) {
     if (floorDensity != null) {
       try {
         return new DensityGraphCompiler(state).compileSeedFloors(noise, floorDensity, shared);
@@ -74,7 +91,7 @@ public final class SeedGridGpu implements AutoCloseable {
         LOGGER.debug("GPU 仅计算种子密度角点：{}", unsupported.getMessage());
       }
     }
-    return new DensityGraphCompiler(state).compileSeedGrid(noise, partitioned);
+    return new DensityGraphCompiler(state).compileSeedGrid(noise, partitioned, maximum);
   }
 
   public float[] sample(DensityVolume grid) {
@@ -86,7 +103,7 @@ public final class SeedGridGpu implements AutoCloseable {
       return null;
     }
     try {
-      var values = program.sampleGrid(runtime, grid, hasFloors ? tile : null);
+      var values = program.sampleGrid(runtime, grid, hasFloors ? tile : null, cpuInputs(grid));
       if (values == null) {
         startCompilation();
         return null;
@@ -105,6 +122,24 @@ public final class SeedGridGpu implements AutoCloseable {
       disable(failure.getMessage());
     }
     return null;
+  }
+
+  private int[] cpuInputs(DensityVolume grid) {
+    if (cpuColumns.isEmpty()) {
+      return null;
+    }
+    var plane = new DensityVolume(grid.sizeX(), 1, grid.sizeZ(),
+        grid.minBlockX(), 0, grid.minBlockZ(), grid.stepBlockX(), 1, grid.stepBlockZ());
+    var context = SamplerContext.builder().enableCaches().build();
+    var inputs = new int[Math.multiplyExact(plane.size(), columns)];
+    cpuColumns.forEach((slot, sampler) -> {
+      try (var values = sampler.bind(context).sampleVolume(plane)) {
+        for (int i = 0; i < plane.size(); i++) {
+          inputs[slot * plane.size() + i] = Float.floatToRawIntBits(values.get(i));
+        }
+      }
+    });
+    return inputs;
   }
 
   /** 等待首次程序编译，随后对整批格点采样。 */
@@ -131,6 +166,28 @@ public final class SeedGridGpu implements AutoCloseable {
         throw new CancellationException("Seed OpenCL compilation wait interrupted");
       }
     }
+  }
+
+  /** 仅在后台编译尚未完成时报告正在准备。 */
+  public boolean isCompiling() {
+    return warming && !disabled;
+  }
+
+  /** 在给定的纳秒预算内等待后台准备完成。 */
+  public float[] sampleReady(DensityVolume grid, DensityVolume tile, long waitNanos) {
+    long deadline = System.nanoTime() + waitNanos;
+    synchronized (this) {
+      while (isCompiling() && waitNanos > 0) {
+        try {
+          TimeUnit.NANOSECONDS.timedWait(this, waitNanos);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          throw new CancellationException("Seed OpenCL compilation wait interrupted");
+        }
+        waitNanos = deadline - System.nanoTime();
+      }
+    }
+    return sample(grid, tile);
   }
 
   private synchronized void startCompilation() {

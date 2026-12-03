@@ -13,7 +13,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
 import net.shiroha233.roadweaver.core.constants.RoadConstants;
 import net.shiroha233.roadweaver.persistence.files.FileBackedAccurateSampleStore;
 import net.shiroha233.roadweaver.terrain.accurate.AccurateHeightSample;
@@ -89,8 +88,7 @@ public final class SampleCatalog {
   }
 
   private SeedTerrainService seedTerrain() {
-    return level.getChunkSource().getGenerator() instanceof NoiseBasedChunkGenerator
-        ? SeedTerrainService.forLevel(level) : null;
+    return SeedTerrainService.supports(level) ? SeedTerrainService.forLevel(level) : null;
   }
 
   private void addGrid(int chunks, int step) {

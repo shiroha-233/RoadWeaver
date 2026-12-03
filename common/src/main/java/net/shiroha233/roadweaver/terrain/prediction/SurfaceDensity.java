@@ -2,12 +2,16 @@ package net.shiroha233.roadweaver.terrain.prediction;
 
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import net.minecraft.core.Direction;
 import net.minecraft.util.Interval;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunctions;
 import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
 import net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule;
+import net.minecraft.world.level.levelgen.densityfunction.TilingMode;
+import net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction;
+import net.minecraft.world.level.levelgen.densityfunction.generator.GradientFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.InterpolatedFunction;
 import net.minecraft.world.level.levelgen.synth.BlendedNoise;
@@ -43,6 +47,15 @@ record SurfaceDensity(int width, int height, float solidAbove,
   };
 
   static SurfaceDensity compile(DensityFunction finalDensity, RandomState random) {
+    return compile(finalDensity, random, false);
+  }
+
+  static SurfaceDensity compileExact(DensityFunction finalDensity, RandomState random) {
+    return compile(finalDensity, random, true);
+  }
+
+  private static SurfaceDensity compile(
+      DensityFunction finalDensity, RandomState random, boolean exact) {
     // As in DHTurbo, enumerate interpolations across the graph, skipping named cave subgraphs.
     // Visiting the original nodes keeps the exact cave-bearing input paired with its envelope.
     var grids = new ArrayList<InterpolatedFunction>(1);
@@ -62,10 +75,14 @@ record SurfaceDensity(int width, int height, float solidAbove,
       return null;
     }
     var grid = grids.getFirst();
+    if (exact && !monotone(grid.input())) {
+      return null;
+    }
     // Vanilla squeeze can round the smallest positive float to zero.
     for (float threshold : new float[] {0, Float.MIN_VALUE}) {
-      if (outputRange(finalDensity, grid, -Float.MAX_VALUE, threshold).max() <= 0
-          && outputRange(finalDensity, grid, Math.nextUp(threshold), Float.MAX_VALUE).min() > 0) {
+      if (outputRange(finalDensity, grid, -Float.MAX_VALUE, threshold, exact).max() <= 0
+          && outputRange(finalDensity, grid, Math.nextUp(threshold), Float.MAX_VALUE, exact)
+              .min() > 0) {
         var input = grid.input();
         var envelope = STRIP_CAVES.rewrite(input);
         return new SurfaceDensity(grid.cellSizeXz(), grid.cellSizeY(), threshold,
@@ -73,6 +90,13 @@ record SurfaceDensity(int width, int height, float solidAbove,
       }
     }
     return null;
+  }
+
+  private static boolean monotone(DensityFunction input) {
+    return input instanceof ConstantFunction || input instanceof GradientFunction gradient
+        && gradient.axis() == Direction.Axis.Y && gradient.tiling() == TilingMode.CLAMP_TO_EDGE
+        && gradient.fromCoordinate() < gradient.toCoordinate()
+        && gradient.fromValue() >= gradient.toValue();
   }
 
   Gpu openGpu(RandomState random) {
@@ -128,7 +152,7 @@ record SurfaceDensity(int width, int height, float solidAbove,
   // Substitute a probe for the grid throughout the final function. Its declared range covers
   // every value on one side of the crossing, including positions a finite spot check could miss.
   private static Interval outputRange(
-      DensityFunction root, InterpolatedFunction grid, float min, float max) {
+      DensityFunction root, InterpolatedFunction grid, float min, float max, boolean exact) {
     var probe = DensityFunctions.yClampedGradient(0, 1, min, max);
     return new DfRewriteRule() {
       @Override
@@ -139,7 +163,8 @@ record SurfaceDensity(int width, int height, float solidAbove,
         if (node == DensityFunctions.beardifier()) {
           return DensityFunctions.zero(); // No structure adjustments in a base-height query.
         }
-        if (node instanceof BinaryFunction binary && binary.type() == BinaryFunction.Type.MIN) {
+        if (!exact && node instanceof BinaryFunction binary
+            && binary.type() == BinaryFunction.Type.MIN) {
           // Named per-block cave caps outside the terrain lattice are removed for the surface.
           if (cave(binary.left())) {
             return rewrite(binary.right());

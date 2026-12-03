@@ -1,6 +1,8 @@
 package net.shiroha233.roadweaver.terrain.prediction;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.DensityBuffer;
 import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
@@ -24,10 +26,13 @@ final class SurfaceCornerGrid implements DensitySampler {
   private final float negativeTolerance;
   private final int[] ceilings;
   private final int floorsOffset;
+  private final float maximum;
+  private long skippedLayers;
+  private List<SurfaceCornerGrid> companions;
 
   SurfaceCornerGrid(RandomState random, DensitySampler.Bound input, DensityCeiling envelope,
       DensityVolume grid, SeedPartialBlend.Tile partial, int firstUpper, float[] upper,
-      float negativeTolerance) {
+      float negativeTolerance, float maximum) {
     this.input = input;
     cellWidth = grid.stepBlockX();
     cellHeight = grid.stepBlockY();
@@ -40,6 +45,7 @@ final class SurfaceCornerGrid implements DensitySampler {
     this.upper = upper;
     this.firstUpper = firstUpper;
     this.negativeTolerance = negativeTolerance;
+    this.maximum = maximum;
     int corners = (levels.length - firstUpper) * width * depth;
     floorsOffset = upper != null && upper.length > corners ? corners : -1;
     if (upper != null) {
@@ -57,6 +63,21 @@ final class SurfaceCornerGrid implements DensitySampler {
 
   boolean hasFloors() {
     return floorsOffset >= 0;
+  }
+
+  void addCompanion(SurfaceCornerGrid companion) {
+    if (companions == null) {
+      companions = new ArrayList<>();
+    }
+    companions.add(companion);
+  }
+
+  void recordSkippedLayers(int count) {
+    skippedLayers += count;
+  }
+
+  long skippedLayers() {
+    return skippedLayers;
   }
 
   int floor(int column) {
@@ -77,7 +98,7 @@ final class SurfaceCornerGrid implements DensitySampler {
         float value = upper[offset + i];
         if (!(value < negativeTolerance)) {
           ends[i] = end;
-          if (value <= -negativeTolerance) {
+          if (value <= maximum + (maximum - negativeTolerance)) {
             upper[offset + i] = Float.NaN;
           }
         }
@@ -87,6 +108,16 @@ final class SurfaceCornerGrid implements DensitySampler {
   }
 
   int firstEmpty(DensityVolume chunk, int firstAir, int endY) {
+    int end = firstEmptyGrid(chunk, firstAir, endY);
+    if (companions != null) {
+      for (var companion : companions) {
+        end = Math.max(end, companion.firstEmptyGrid(chunk, firstAir, endY));
+      }
+    }
+    return end;
+  }
+
+  private int firstEmptyGrid(DensityVolume chunk, int firstAir, int endY) {
     if (ceilings == null) {
       return ceiling.firstEmpty(chunk, firstAir, endY);
     }
@@ -108,6 +139,25 @@ final class SurfaceCornerGrid implements DensitySampler {
   }
 
   boolean isNonPositive(DensityVolume chunk, int bandStart) {
+    if (!isGridNonPositive(chunk, bandStart)) {
+      return false;
+    }
+    if (companions != null) {
+      int min = Math.max(chunk.minBlockY(), bandStart);
+      int end = Math.min(chunk.maxBlockY() + 1, bandStart + cellHeight);
+      for (var companion : companions) {
+        int start = Math.floorDiv(min, companion.cellHeight) * companion.cellHeight;
+        for (int y = start; y < end; y += companion.cellHeight) {
+          if (!companion.isGridNonPositive(chunk, y)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  private boolean isGridNonPositive(DensityVolume chunk, int bandStart) {
     int fromX = Math.floorDiv(chunk.minBlockX(), cellWidth) - firstX;
     int fromZ = Math.floorDiv(chunk.minBlockZ(), cellWidth) - firstZ;
     int toX = Math.floorDiv(chunk.maxBlockX(), cellWidth) - firstX + 1;
@@ -127,7 +177,7 @@ final class SurfaceCornerGrid implements DensitySampler {
       for (int z = fromZ; z <= toZ; z++) {
         for (int x = fromX; x <= toX; x++) {
           float value = plane[base + z * width + x];
-          if (!Float.isFinite(value) || value >= 0) {
+        if (!Float.isFinite(value) || value >= maximum) {
             return false;
           }
           lowest = Math.min(lowest, value);
@@ -135,7 +185,7 @@ final class SurfaceCornerGrid implements DensitySampler {
         }
       }
     }
-    return DensityCeiling.strictlyNegative(lowest, highest);
+    return DensityCeiling.below(lowest, highest, maximum);
   }
 
   private boolean gpuBandIsNegative(int fromX, int toX, int fromZ, int toZ, int y) {

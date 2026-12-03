@@ -6,6 +6,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -31,6 +32,7 @@ final class PredictionStore implements AutoCloseable {
   }
 
   private final Path directory;
+  private final boolean temporary;
   private final String fingerprint;
   private final int biomeCount;
   private final Generator generator;
@@ -46,12 +48,27 @@ final class PredictionStore implements AutoCloseable {
 
   PredictionStore(Path directory, String fingerprint, int biomeCount, Generator generator,
                   int workers) {
+    this(directory, fingerprint, biomeCount, generator, workers, false);
+  }
+
+  PredictionStore(Path directory, String fingerprint, int biomeCount, Generator generator,
+      int workers, boolean temporary) {
     this.directory = directory;
+    this.temporary = temporary;
     this.fingerprint = fingerprint;
     this.biomeCount = biomeCount;
     this.generator = generator;
     this.workers = workers;
     permits = new Semaphore(workers, true);
+  }
+
+  static Path sessionDirectory() {
+    try {
+      return Files.createTempDirectory("roadweaver-seed-");
+    } catch (IOException failure) {
+      LoggerFactory.getLogger("roadweaver").warn("种子瓦片保存在会话内存中", failure);
+      return null;
+    }
   }
 
   CompletableFuture<Void> prepare(int minX, int minZ, int maxX, int maxZ, LongConsumer progress) {
@@ -60,6 +77,11 @@ final class PredictionStore implements AutoCloseable {
 
   CompletableFuture<Void> prepare(int minX, int minZ, int maxX, int maxZ, LongConsumer progress,
                                   boolean missingOnly) {
+    return prepare(minX, minZ, maxX, maxZ, progress, missingOnly, null);
+  }
+
+  CompletableFuture<Void> prepare(int minX, int minZ, int maxX, int maxZ, LongConsumer progress,
+      boolean missingOnly, SeedGpuWait.Batch batch) {
     if (maxX < minX || maxZ < minZ) {
       throw new IllegalArgumentException("Invalid prediction rectangle");
     }
@@ -73,26 +95,34 @@ final class PredictionStore implements AutoCloseable {
     for (int i = 0; i < lanes.length; i++) {
       var lane = new CompletableFuture<Void>();
       lanes[i] = lane;
-      tasks.add(jobs.submit(() -> {
+      Runnable task = () -> {
         try {
           for (long n; (n = cursor.getAndIncrement()) < total; ) {
             checkActive();
             int tx = x0 + (int) (n % width);
             int tz = z0 + (int) (n / width);
-            if (missingOnly && hasTile(tx, tz)) {
+            boolean cached = (missingOnly || batch != null) && hasTile(tx, tz);
+            if (missingOnly && cached) {
               continue;
             }
             prepareTile(tx, tz, minX, minZ, maxX, maxZ, progress);
+            if (batch != null && !cached) {
+              batch.tileFinished();
+            }
           }
           lane.complete(null);
         } catch (RuntimeException | Error failure) {
           cursor.set(total);
           lane.completeExceptionally(failure);
         }
-      }));
+      };
+      tasks.add(jobs.submit(batch == null ? task : () -> batch.run(task)));
     }
     var prepared = CompletableFuture.allOf(lanes);
     prepared.whenComplete((result, failure) -> {
+      if (batch != null) {
+        batch.stop();
+      }
       if (prepared.isCancelled()) {
         tasks.forEach(task -> task.cancel(true));
       }
@@ -142,6 +172,23 @@ final class PredictionStore implements AutoCloseable {
     return false;
   }
 
+  long uncachedTiles(int minX, int minZ, int maxX, int maxZ) {
+    int x0 = minX >> 8;
+    int z0 = minZ >> 8;
+    int x1 = maxX >> 8;
+    int z1 = maxZ >> 8;
+    long count = (x1 - x0 + 1L) * (z1 - z0 + 1L);
+    if (count < 16) {
+      return count;
+    }
+    indexExistingTiles();
+    return count - available.keySet().stream().filter(position -> {
+      int x = (int) (position >>> 32);
+      int z = position.intValue();
+      return x >= x0 && x <= x1 && z >= z0 && z <= z1;
+    }).count();
+  }
+
   boolean hasAnyTile(int minX, int minZ, int maxX, int maxZ) {
     if ((long) (maxX - minX + 1) * (maxZ - minZ + 1) > available.size()) {
       return available.keySet().stream().anyMatch(pos -> {
@@ -163,6 +210,9 @@ final class PredictionStore implements AutoCloseable {
   }
 
   synchronized long cachedRevision(int minX, int minZ, int maxX, int maxZ) {
+    if (directory == null) {
+      return coverageVersion.get();
+    }
     long revision = 0;
     for (int tz = minZ; tz <= maxZ; tz++) {
       for (int tx = minX; tx <= maxX; tx++) {
@@ -175,7 +225,7 @@ final class PredictionStore implements AutoCloseable {
   synchronized void indexExistingTiles() {
     if (indexed) return;
     checkActive();
-    if (Files.isDirectory(directory)) {
+    if (directory != null && Files.isDirectory(directory)) {
       try (var files = Files.find(directory, 2, (path, attrs) ->
           attrs.isRegularFile() && path.getFileName().toString().endsWith(".rwt"))) {
         files.forEach(path -> {
@@ -203,12 +253,17 @@ final class PredictionStore implements AutoCloseable {
   /** 只读取完整的已发布瓦片，缺失、损坏或仍在写入时返回空。 */
   PredictedTile readExisting(int tx, int tz) {
     long key = key(tx, tz);
+    Long indexedRevision;
     synchronized (this) {
       checkActive();
       PredictedTile cached = memory.get(key);
       if (cached != null) {
         return cached;
       }
+      indexedRevision = available.get(key);
+    }
+    if (directory == null) {
+      return null;
     }
     Path file = directory.resolve(Integer.toString(tx)).resolve(tz + ".rwt");
     try {
@@ -216,12 +271,19 @@ final class PredictionStore implements AutoCloseable {
       synchronized (this) {
         checkActive();
         memory.putIfAbsent(key, value);
+        markAvailable(key);
         if (memory.size() > 32) {
           memory.remove(memory.keySet().iterator().next());
         }
       }
       return value;
     } catch (IOException unreadable) {
+      synchronized (this) {
+        if (indexedRevision != null && !pending.containsKey(key)
+            && available.remove(key, indexedRevision)) {
+          coverageVersion.incrementAndGet();
+        }
+      }
       return null;
     }
   }
@@ -274,7 +336,8 @@ final class PredictionStore implements AutoCloseable {
         synchronized (this) {
           checkActive();
           memory.put(key, result);
-          if (memory.size() > 32) {
+          markAvailable(key);
+          if (directory != null && memory.size() > 32) {
             memory.remove(memory.keySet().iterator().next());
           }
         }
@@ -305,6 +368,9 @@ final class PredictionStore implements AutoCloseable {
   }
 
   private PredictedTile loadOrPredict(int tx, int tz, IntConsumer completedRows) {
+    if (directory == null) {
+      return predict(tx, tz, completedRows);
+    }
     Path file = directory.resolve(Integer.toString(tx)).resolve(tz + ".rwt");
     try {
       return PredictedTile.load(file, fingerprint, tx, tz, biomeCount);
@@ -313,23 +379,45 @@ final class PredictionStore implements AutoCloseable {
       if (!Files.isRegularFile(file) || !Files.isReadable(file)) {
         throw new UncheckedIOException(invalid);
       }
+      synchronized (this) {
+        if (available.remove(key(tx, tz)) != null) {
+          coverageVersion.incrementAndGet();
+        }
+      }
       LoggerFactory.getLogger("roadweaver").warn("重新生成损坏的预测瓦片 {}", file, invalid);
     }
-    PredictedTile result = generator.predict(tx, tz, rows -> {
-      checkActive();
-      completedRows.accept(rows);
-    });
+    PredictedTile result = predict(tx, tz, completedRows);
+    if (temporary) {
+      synchronized (this) {
+        save(result, file, tx, tz);
+      }
+    } else {
+      save(result, file, tx, tz);
+    }
+    return result;
+  }
+
+  private void save(PredictedTile result, Path file, int tx, int tz) {
     checkActive();
     try {
       result.save(file, fingerprint, tx, tz);
     } catch (IOException failure) {
       throw new UncheckedIOException(failure);
     }
-    synchronized (this) {
-      checkActive();
-      available.put(key(tx, tz), coverageVersion.incrementAndGet());
+  }
+
+  private void markAvailable(long key) {
+    Long revision = available.get(key);
+    if (revision == null || revision == 0) {
+      available.put(key, coverageVersion.incrementAndGet());
     }
-    return result;
+  }
+
+  private PredictedTile predict(int tx, int tz, IntConsumer completedRows) {
+    return generator.predict(tx, tz, rows -> {
+      checkActive();
+      completedRows.accept(rows);
+    });
   }
 
   private void checkActive() {
@@ -345,6 +433,15 @@ final class PredictionStore implements AutoCloseable {
     memory.clear();
     for (var task : pending.values()) {
       task.cancel(false);
+    }
+    if (temporary && directory != null) {
+      try (var paths = Files.walk(directory)) {
+        for (var path : paths.sorted(Comparator.reverseOrder()).toList()) {
+          Files.deleteIfExists(path);
+        }
+      } catch (IOException failure) {
+        LoggerFactory.getLogger("roadweaver").debug("无法清理种子瓦片会话目录 {}", directory, failure);
+      }
     }
   }
 }

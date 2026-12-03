@@ -1,11 +1,13 @@
 package net.shiroha233.roadweaver.terrain.prediction;
 
-import java.util.Arrays;
 import it.unimi.dsi.fastutil.longs.Long2FloatOpenHashMap;
+import java.util.Arrays;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.QuartPos;
 import net.minecraft.resources.Identifier;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Aquifer;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.PositionalRandomFactory;
@@ -33,15 +35,24 @@ final class BaseColumnAquifers {
   private final PositionalRandomFactory random;
   private final DensityFunction surface;
   private final int lavaCutoff;
+  private final boolean defaultBlockWater;
+  private final int globalSurface;
   private final SeedGridGpu gpu;
 
   BaseColumnAquifers(NoiseGeneratorSettings settings, RandomState state, boolean useGpu) {
+    this(settings, state, useGpu, BatchedSeedHeightSampler.fluidPicker(settings));
+  }
+
+  BaseColumnAquifers(NoiseGeneratorSettings settings, RandomState state, boolean useGpu,
+      Aquifer.FluidPicker fluids) {
     config = settings.aquifers().orElse(null);
-    fluids = BatchedSeedHeightSampler.fluidPicker(settings);
+    this.fluids = fluids;
+    defaultBlockWater = settings.defaultBlock().getFluidState().is(FluidTags.WATER);
     random = state.getOrCreateRandomFactory(Identifier.withDefaultNamespace("aquifer"));
     surface = config == null ? null : SeedSurfaceSampler.optimizeBranches(config.surfaceLevel());
     gpu = config != null && useGpu ? SeedGridGpu.open(state, config.surfaceLevel(), false) : null;
     lavaCutoff = Math.min(BatchedSeedHeightSampler.LAVA_LEVEL, settings.seaLevel());
+    globalSurface = settings.defaultFluid().isAir() ? lavaCutoff : settings.seaLevel();
   }
 
   String deviceName() {
@@ -134,6 +145,8 @@ final class BaseColumnAquifers {
       private final int minGridY;
       private final int firstAirY;
       private final int[] pressureCeilings;
+      private final int[] fluidCeilings;
+      private final Aquifer.FluidStatus[] uniformFluids;
 
       Group(Aquifer aquifer, DensityVolume volume) {
         this.aquifer = aquifer;
@@ -145,6 +158,8 @@ final class BaseColumnAquifers {
             : (int) Math.clamp((long) access.roadweaver$getSkipSamplingAboveY() + 1,
                 volume.minBlockY(), (long) volume.maxBlockY() + 1);
         pressureCeilings = access == null ? null : new int[gridY(firstAirY) - minGridY + 1];
+        fluidCeilings = access == null ? null : new int[pressureCeilings.length];
+        uniformFluids = access == null ? null : new Aquifer.FluidStatus[pressureCeilings.length];
         if (pressureCeilings != null) {
           Arrays.fill(pressureCeilings, UNKNOWN);
         }
@@ -169,6 +184,44 @@ final class BaseColumnAquifers {
 
       Aquifer aquifer() {
         return aquifer;
+      }
+
+      void surface(DensityVolume volume, int floor, int x, int z, int index, int[] surfaces,
+          boolean[] water) {
+        int top = Math.min(volume.maxBlockY(), Math.max(globalSurface, firstAirY) - 1);
+        for (int y = top; y >= Math.max(floor, volume.minBlockY());) {
+          BlockState state = null;
+          if (access != null && y < firstAirY) {
+            int gy = gridY(y);
+            pressureCeilingAt(y);
+            int layer = gy - minGridY;
+            int ceiling = Math.max(fluidCeilings[layer], lavaCutoff);
+            if (y >= ceiling) {
+              y = Math.max(ceiling - 1, gy * HEIGHT - 2);
+              continue;
+            }
+            var uniform = uniformFluids[layer];
+            if (uniform != null) {
+              state = y < lavaCutoff ? fluids.computeFluid(x, y, z).at(y) : uniform.at(y);
+              if (state.isAir() && y >= lavaCutoff) {
+                y = Math.max(lavaCutoff - 1, gy * HEIGHT - 2);
+                continue;
+              }
+            }
+          }
+          if (state == null) {
+            state = aquifer == null ? fluids.computeFluid(x, y, z).at(y)
+                : aquifer.computeSubstance(x, y, z, Double.NEGATIVE_INFINITY);
+          }
+          if (state != null && !state.isAir()) {
+            surfaces[index] = y + 1;
+            water[index] = state.getFluidState().is(FluidTags.WATER);
+            return;
+          }
+          y--;
+        }
+        surfaces[index] = floor;
+        water[index] = floor > volume.minBlockY() && defaultBlockWater;
       }
 
       private int pressureCeilingAt(int y) {
@@ -209,6 +262,11 @@ final class BaseColumnAquifers {
               highest = Math.max(highest, fluid.fluidLevel());
             }
           }
+        }
+        int layer = gridY - minGridY;
+        fluidCeilings[layer] = highest;
+        if (uniform) {
+          uniformFluids[layer] = first;
         }
         return uniform ? UNKNOWN + 1 : (int) Math.min(Integer.MAX_VALUE,
             (long) highest + PRESSURE_PADDING);

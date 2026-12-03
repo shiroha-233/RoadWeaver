@@ -51,8 +51,7 @@ public final class PredictedTerrainField implements PathTerrainField {
 
   @Override
   public int height(int x, int z) {
-    int floor = oceanFloor(x, z);
-    return service.predictor.hasFluid ? Math.max(floor, seaLevel()) : floor;
+    return tile(x, z).surface(x, z, seaLevel(), service.predictor.hasFluid);
   }
 
   @Override
@@ -62,7 +61,12 @@ public final class PredictedTerrainField implements PathTerrainField {
 
   @Override
   public boolean isColumnWater(int x, int z) {
-    return service.predictor.hasFluid && oceanFloor(x, z) < seaLevel();
+    return tile(x, z).wet(x, z, seaLevel(), service.predictor.hasFluid);
+  }
+
+  @Override
+  public int waterDepth(int x, int z) {
+    return isColumnWater(x, z) ? height(x, z) - oceanFloor(x, z) : 0;
   }
 
   @Override
@@ -85,11 +89,12 @@ public final class PredictedTerrainField implements PathTerrainField {
     var tile = tile(x, z);
     int floor = tile.ground(x, z);
     int sea = seaLevel();
-    boolean wet = service.predictor.hasFluid && floor < sea;
+    boolean wet = tile.wet(x, z, sea, service.predictor.hasFluid);
+    int surface = tile.surface(x, z, sea, service.predictor.hasFluid);
     var biome = service.predictor.palette.get(tile.biome(x, z));
     boolean waterBiome = biome.is(BiomeTags.IS_RIVER) || biome.is(BiomeTags.IS_OCEAN)
         || biome.is(BiomeTags.IS_DEEP_OCEAN);
-    return new SampleBundle(wet ? sea : floor, floor, wet, waterBiome, Math.max(0, sea - floor));
+    return new SampleBundle(surface, floor, wet, waterBiome, wet ? surface - floor : 0);
   }
 
   @Override

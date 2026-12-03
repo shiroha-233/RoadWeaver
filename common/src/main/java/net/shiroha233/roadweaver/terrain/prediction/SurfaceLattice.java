@@ -33,7 +33,8 @@ final class SurfaceLattice {
   private final float[][] levels;
 
   SurfaceLattice(SurfaceDensity density, SamplerContext context, DensityBufferPool pool,
-      int minY, int maxY, int sea, int originX, int originZ, SurfaceDensity.Gpu gpu) {
+      int minY, int maxY, int sea, int originX, int originZ, SurfaceDensity.Gpu gpu,
+      SeedGpuWait wait) {
     this.originX = originX;
     this.originZ = originZ;
     this.minY = minY;
@@ -50,7 +51,7 @@ final class SurfaceLattice {
     firstZ = Math.floorDiv(originZ, cellWidth);
     width = Math.floorDiv(originX + PredictedTile.SIZE - 1, cellWidth) - firstX + 2;
     depth = Math.floorDiv(originZ + PredictedTile.SIZE - 1, cellWidth) - firstZ + 2;
-    var gpuContext = gpu == null ? null : gpuContext(gpu, pool);
+    var gpuContext = gpu == null ? null : gpuContext(gpu, pool, wait);
     envelope = gpuContext == null ? density.envelope().bind(context)
         : gpu.envelope().bind(gpuContext);
     detailed = gpuContext == null ? density.detailed().bind(context)
@@ -72,7 +73,8 @@ final class SurfaceLattice {
     }
   }
 
-  private SamplerContext gpuContext(SurfaceDensity.Gpu gpu, DensityBufferPool pool) {
+  private SamplerContext gpuContext(SurfaceDensity.Gpu gpu, DensityBufferPool pool,
+      SeedGpuWait wait) {
     int seaLevel = Math.clamp(Math.floorDiv(sea, cellHeight), lowestLevel, highestLevel);
     int bottom = Math.max(lowestLevel, seaLevel - 2);
     int top = Math.min(highestLevel, seaLevel + 3);
@@ -80,7 +82,7 @@ final class SurfaceLattice {
     var grid = new DensityVolume(firstX + width - anchor, top - bottom + 1, depth,
         anchor * cellWidth, bottom * cellHeight, firstZ * cellWidth,
         cellWidth, cellHeight, cellWidth);
-    var samples = gpu.noise().sampleReady(grid);
+    var samples = SeedGpuWait.sample(wait, gpu.noise(), grid, null);
     if (samples == null) {
       return null;
     }

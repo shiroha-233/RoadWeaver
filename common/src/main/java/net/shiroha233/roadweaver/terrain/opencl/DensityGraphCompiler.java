@@ -3,8 +3,10 @@ package net.shiroha233.roadweaver.terrain.opencl;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import net.minecraft.util.CubicSpline;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
@@ -53,6 +55,7 @@ final class DensityGraphCompiler {
   private final StringBuilder source = new StringBuilder();
   private final IdentityHashMap<DensityFunction, String> bounds = new IdentityHashMap<>();
   private final List<DensityFunction> columns = new ArrayList<>();
+  private final Map<Integer, DensityFunction> cpuColumns = new LinkedHashMap<>();
   private final List<SeedAxisLayer> axisLayers = new ArrayList<>();
   private final IdentityHashMap<Noise, Integer> noiseIndices = new IdentityHashMap<>();
   private int[] permutations = new int[0];
@@ -86,9 +89,13 @@ final class DensityGraphCompiler {
   }
 
   SeedGrid compileSeedGrid(DensityFunction root, boolean partitioned) {
+    return compileSeedGrid(root, partitioned, 0);
+  }
+
+  SeedGrid compileSeedGrid(DensityFunction root, boolean partitioned, float maximum) {
     seedGrid = true;
     if (partitioned) {
-      return compilePartitioned(root);
+      return compilePartitioned(root, maximum);
     }
     String entry = function(root);
     return seedSource("""
@@ -109,9 +116,9 @@ final class DensityGraphCompiler {
     return compileSeedGrid(root, true);
   }
 
-  private SeedGrid compilePartitioned(DensityFunction root) {
+  private SeedGrid compilePartitioned(DensityFunction root, float maximum) {
     float magnitude = Math.max(Math.abs(root.range().min()), Math.abs(root.range().max()));
-    float tolerance = -32 * Math.ulp(magnitude);
+    float tolerance = maximum - 32 * Math.ulp(magnitude);
     if (!Float.isFinite(tolerance)) {
       throw new UnsupportedOperationException("Nonfinite seed corner range");
     }
@@ -122,8 +129,17 @@ final class DensityGraphCompiler {
     names.clear();
     var choices = new StringBuilder();
     for (int i = 0; i < columns.size(); i++) {
-      choices.append("case ").append(i).append(": value = ")
-          .append(function(columns.get(i))).append("(x, 0, z, rwP, rwO); break;\n");
+      var column = columns.get(i);
+      try {
+        String name = function(column);
+        choices.append("case ").append(i).append(": value = ")
+            .append(name).append("(x, 0, z, rwP, rwO); break;\n");
+      } catch (UnsupportedOperationException unsupported) {
+        cpuColumns.put(i, column);
+      }
+    }
+    if (!cpuColumns.isEmpty()) {
+      choices.append("default: return;\n");
     }
     String axisKernel = axisLayers.isEmpty() ? "" : compileAxes();
     String kernels = """
@@ -160,13 +176,14 @@ final class DensityGraphCompiler {
   private SeedGrid seedSource(String kernels, float tolerance) {
     int noises = noiseIndices.size();
     return new SeedGrid(withKernels(kernels), columns.size(), axisLayers.size(), tolerance,
-        floorKernels != null,
+        floorKernels != null, Map.copyOf(cpuColumns),
         Arrays.copyOf(permutations, noises * WORDS_PER_PERMUTATION),
         Arrays.copyOf(offsets, noises * OFFSETS_PER_NOISE));
   }
 
   record SeedGrid(String source, int columns, int axisLayers, float negativeTolerance,
-      boolean hasFloors, int[] permutations, double[] offsets) {
+      boolean hasFloors, Map<Integer, DensityFunction> cpuColumns,
+      int[] permutations, double[] offsets) {
     boolean partitioned() {
       return Float.isFinite(negativeTolerance);
     }

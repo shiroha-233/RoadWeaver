@@ -1,11 +1,14 @@
 package net.shiroha233.roadweaver.terrain.prediction;
 
 import java.util.Arrays;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.IntConsumer;
 import net.minecraft.SharedConstants;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 import net.minecraft.world.level.levelgen.NoiseSettings;
 import net.minecraft.world.level.levelgen.RandomState;
+import net.minecraft.world.level.levelgen.Aquifer;
+import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
 
@@ -21,45 +24,50 @@ final class BoundedSeedHeightSampler implements AutoCloseable {
   private final BaseColumnAquifers aquifers;
   private final SeedSurfaceSampler sampler;
   private final int gridOffset;
+  private final LongAdder skippedLayers = new LongAdder();
 
   private BoundedSeedHeightSampler(RandomState random, NoiseGeneratorSettings settings,
-      NoiseSettings bounds, int bottom, SeedSurfaceSampler sampler) {
+      NoiseSettings bounds, int bottom, SeedSurfaceSampler sampler, Aquifer.FluidPicker picker) {
     this.random = random;
     this.bounds = bounds;
     this.bottom = bottom;
     this.sampler = sampler;
-    aquifers = new BaseColumnAquifers(settings, random, sampler.isAccelerated());
+    aquifers = new BaseColumnAquifers(settings, random, sampler.isAccelerated(), picker);
     gridOffset = settings.aquifers().isPresent() ? BatchedSeedHeightSampler.AQUIFER_GRID_OFFSET : 0;
   }
 
   static BoundedSeedHeightSampler create(RandomState random, NoiseGeneratorSettings settings,
-      NoiseSettings bounds, int bottom, boolean useGpu) {
+      NoiseSettings bounds, int bottom, boolean useGpu, DensityFunction density,
+      Aquifer.FluidPicker picker) {
     var opaque = BatchedSeedHeightSampler.OCEAN_FLOOR;
     if (bounds.height() <= 0 || !opaque.test(settings.defaultBlock())
         || opaque.test(settings.defaultFluid()) || SharedConstants.DEBUG_DISABLE_AQUIFERS
         || SharedConstants.DEBUG_DISABLE_FLUID_GENERATION) {
       return null;
     }
-    var sampler = SeedSurfaceSampler.create(random, settings.noiseRouter().finalDensity(),
+    var sampler = SeedSurfaceSampler.create(random, density,
         settings.aquifers().orElse(null), useGpu, settings.seaLevel());
     return sampler == null ? null : new BoundedSeedHeightSampler(
-        random, settings, bounds, bottom, sampler);
+        random, settings, bounds, bottom, sampler, picker);
   }
 
-  void fill(int originX, int originZ, int[] heights, IntConsumer completedRows) {
-    if (sampleTile(originX, originZ, heights, completedRows) && !sampler.gpuFloorsEnabled()) {
-      sampleTile(originX, originZ, heights, rows -> {});
+  void fill(int originX, int originZ, int[] heights, int[] surfaces, boolean[] water,
+      IntConsumer completedRows, SeedGpuWait wait) {
+    if (sampleTile(originX, originZ, heights, surfaces, water, completedRows, wait)
+        && !sampler.gpuFloorsEnabled()) {
+      sampleTile(originX, originZ, heights, surfaces, water, rows -> {}, wait);
     }
   }
 
-  private boolean sampleTile(int originX, int originZ, int[] heights, IntConsumer completedRows) {
+  private boolean sampleTile(int originX, int originZ, int[] heights, int[] surfaces,
+      boolean[] water, IntConsumer completedRows, SeedGpuWait wait) {
     SeedTerrainPredictor.checkInterrupted();
     Arrays.fill(heights, MISSING);
     int minY = bounds.minY();
     var tile = new DensityVolume(SIZE, bounds.height(), SIZE, originX, minY, originZ);
     var pool = random.acquireDensityBufferPool();
     try {
-      var corners = sampler.corners(pool, tile);
+      var corners = sampler.corners(pool, tile, wait);
       var context = sampler.context(pool, corners);
       var density = sampler.bind(context);
       var fluids = aquifers.bind(context, random.samplersWithContext(context), tile);
@@ -91,6 +99,7 @@ final class BoundedSeedHeightSampler implements AutoCloseable {
             }
           }
           if (accepted == width * depth) {
+            fillSurface(volume, aquifer, heights, surfaces, water, groupOffset);
             col += width;
             continue;
           }
@@ -106,14 +115,28 @@ final class BoundedSeedHeightSampler implements AutoCloseable {
                   groupOffset + dz * SIZE + dx, accepted > 0);
             }
           }
+          fillSurface(volume, aquifer, heights, surfaces, water, groupOffset);
           col += width;
         }
         row += depth;
         completedRows.accept(row);
       }
+      skippedLayers.add(corners.skippedLayers());
       return acceptedFloors;
     } finally {
       random.releaseDensityBufferPool(pool);
+    }
+  }
+
+  private static void fillSurface(DensityVolume volume, BaseColumnAquifers.Tile.Group aquifer,
+      int[] floors, int[] surfaces, boolean[] water, int offset) {
+    for (int z = 0; z < volume.sizeZ(); z++) {
+      int row = offset + z * SIZE;
+      for (int x = 0; x < volume.sizeX(); x++) {
+        int column = row + x;
+        aquifer.surface(volume, floors[column], volume.blockX(x), volume.blockZ(z), column,
+            surfaces, water);
+      }
     }
   }
 
@@ -194,7 +217,9 @@ final class BoundedSeedHeightSampler implements AutoCloseable {
       }
     }
     int terrainEnd = corners.firstEmpty(volume, minY, volume.maxBlockY() + 1);
-    for (int end = aquifer.endOfSearch(terrainEnd);
+    int first = aquifer.endOfSearch(terrainEnd);
+    corners.recordSkippedLayers(volume.maxBlockY() + 1 - first);
+    for (int end = first;
         end > minY && remaining > 0;) {
       int start = Math.max(minY, corners.bandStart(end));
       long pressure = aquifer.solidMask(start, end);
@@ -203,6 +228,8 @@ final class BoundedSeedHeightSampler implements AutoCloseable {
         var band = new DensityVolume(width, end - samplingStart, depth,
             volume.minBlockX(), samplingStart, volume.minBlockZ());
         remaining -= sampleBand(band, start, density, aquifer, pressure, heights, offset);
+      } else {
+        corners.recordSkippedLayers(end - start);
       }
       end = start;
     }
@@ -216,6 +243,10 @@ final class BoundedSeedHeightSampler implements AutoCloseable {
         }
       }
     }
+  }
+
+  long skippedLayers() {
+    return skippedLayers.sum();
   }
 
   private static int sampleBand(DensityVolume band, int start, DensitySampler.Bound density,

@@ -11,39 +11,49 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
+import net.shiroha233.roadweaver.api.SeedTerrainExtensions;
 import net.shiroha233.roadweaver.config.ConfigService;
 import net.shiroha233.roadweaver.config.ModConfig;
 import net.shiroha233.roadweaver.config.sub.ExperimentalRoadConfig.SeedSamplingBackend;
 import net.shiroha233.roadweaver.persistence.WorldgenFingerprint;
 import net.shiroha233.roadweaver.terrain.opencl.OpenCLRuntime;
 import net.shiroha233.roadweaver.util.FileStoragePathResolver;
+import org.slf4j.LoggerFactory;
 
 /** 主世界的逐柱种子预测服务，按世界生命周期隔离缓存和工作线程。 */
 public final class SeedTerrainService {
   private static final Map<ServerLevel, SeedTerrainService> LEVELS = new IdentityHashMap<>();
-  private static final Map<ServerLevel, WorldgenFingerprint> FINGERPRINTS = new IdentityHashMap<>();
+  private static final Map<ServerLevel, CacheIdentity> FINGERPRINTS = new IdentityHashMap<>();
   final SeedTerrainPredictor predictor;
   final PredictionStore store;
   private final WorldgenFingerprint fingerprint;
 
   private SeedTerrainService(ServerLevel level) {
-    if (!Level.OVERWORLD.equals(level.dimension())
-        || !(level.getChunkSource().getGenerator() instanceof NoiseBasedChunkGenerator noise)) {
-      throw new IllegalArgumentException("Seed prediction requires a noise-based Overworld");
+    if (!supports(level)) {
+      throw new IllegalArgumentException("Seed prediction requires an Overworld");
     }
     var performance = ConfigService.get().performance();
+    var generator = level.getChunkSource().getGenerator();
+    var provider = SeedTerrainExtensions.generator(level).orElse(null);
     predictor = new SeedTerrainPredictor(
-        noise, level.getChunkSource().getGeneratorState().randomState(), level,
-        () -> usesGpu(ConfigService.get()));
-    fingerprint = fingerprintFor(level);
-    Path directory = FileStoragePathResolver.categoryRoot(level, "seed_terrain")
-        .resolve(fingerprint.namespace());
+        generator, level.getChunkSource().getGeneratorState().randomState(), level,
+        () -> usesGpu(ConfigService.get()), provider);
+    var identity = cacheIdentity(level);
+    fingerprint = identity.fingerprint();
+    Path directory = identity.persistent()
+        ? FileStoragePathResolver.categoryRoot(level, "seed_terrain").resolve(fingerprint.namespace())
+        : PredictionStore.sessionDirectory();
     int processors = Runtime.getRuntime().availableProcessors();
     int workers = predictor.usesBoundedSampling()
         ? Math.min(performance.initialGenerationThreads(), processors)
         : Math.clamp(processors / 2, 1, 8);
+    if ((provider != null && !provider.supportsParallelQueries())
+        || (provider == null && !(generator instanceof NoiseBasedChunkGenerator))
+        || !identity.parallel()) {
+      workers = 1;
+    }
     store = new PredictionStore(directory, fingerprint.namespace(), predictor.palette.size(),
-        predictor::predict, workers);
+        predictor::predict, workers, !identity.persistent());
   }
 
   /** 在已启用种子预测的客户端或服务端提前识别 OpenCL 设备。 */
@@ -63,9 +73,33 @@ public final class SeedTerrainService {
     return LEVELS.computeIfAbsent(level, SeedTerrainService::new);
   }
 
-  public static synchronized WorldgenFingerprint fingerprintFor(ServerLevel level) {
-    return FINGERPRINTS.computeIfAbsent(level, PredictionFingerprint::create);
+  /** 判断当前维度是否使用基准列预测。 */
+  public static boolean supports(ServerLevel level) {
+    return Level.OVERWORLD.equals(level.dimension());
   }
+
+  public static synchronized WorldgenFingerprint fingerprintFor(ServerLevel level) {
+    return cacheIdentity(level).fingerprint();
+  }
+
+  /** 判断当前生成器及扩展能否提供跨会话身份。 */
+  public static synchronized boolean hasPersistentFingerprint(ServerLevel level) {
+    return cacheIdentity(level).persistent();
+  }
+
+  private static CacheIdentity cacheIdentity(ServerLevel level) {
+    return FINGERPRINTS.computeIfAbsent(level, value -> {
+      try {
+        return PredictionFingerprint.identity(value);
+      } catch (RuntimeException failure) {
+        LoggerFactory.getLogger("roadweaver").warn(
+            "种子地形仅使用会话缓存 dimension={}", value.dimension().identifier(), failure);
+        return PredictionFingerprint.sessionOnly(false);
+      }
+    });
+  }
+
+  record CacheIdentity(WorldgenFingerprint fingerprint, boolean persistent, boolean parallel) {}
 
   public static synchronized void clear(ServerLevel level) {
     var service = LEVELS.remove(level);
@@ -95,6 +129,12 @@ public final class SeedTerrainService {
     return usesGpu(ConfigService.get());
   }
 
+  /** 返回当前世界采用的种子采样路径、设备和累计裁剪高度层。 */
+  public SamplingDiagnostics diagnostics() {
+    return new SamplingDiagnostics(predictor.samplingPath(), predictor.deviceName(),
+        predictor.skippedLayers());
+  }
+
   private void close() {
     store.close();
     predictor.close();
@@ -102,7 +142,13 @@ public final class SeedTerrainService {
 
   public CompletableFuture<Void> prepare(int minX, int minZ, int maxX, int maxZ,
                                          LongConsumer completedColumns) {
-    return store.prepare(minX, minZ, maxX, maxZ, completedColumns);
+    return store.prepare(minX, minZ, maxX, maxZ, completedColumns, false,
+        gpuBatch(minX, minZ, maxX, maxZ));
+  }
+
+  private SeedGpuWait.Batch gpuBatch(int minX, int minZ, int maxX, int maxZ) {
+    return requestsOpenCl() && minX <= maxX && minZ <= maxZ
+        ? SeedGpuWait.batch(store.uncachedTiles(minX, minZ, maxX, maxZ)) : null;
   }
 
   public PredictedTerrainField field(int minX, int minZ, int maxX, int maxZ) {
@@ -135,7 +181,8 @@ public final class SeedTerrainService {
 
   public CompletableFuture<Void> prepareMissing(int minX, int minZ, int maxX, int maxZ) {
     store.indexExistingTiles();
-    return store.prepare(minX, minZ, maxX, maxZ, ignored -> {}, true);
+    return store.prepare(minX, minZ, maxX, maxZ, ignored -> {}, true,
+        gpuBatch(minX, minZ, maxX, maxZ));
   }
 
   public Column column(int x, int z) {
@@ -145,8 +192,8 @@ public final class SeedTerrainService {
 
   private Column column(PredictedTile tile, int x, int z) {
     int floor = tile.ground(x, z);
-    boolean wet = predictor.hasFluid && floor < predictor.sea;
-    return new Column(floor, wet ? predictor.sea : floor, wet,
+    boolean wet = tile.wet(x, z, predictor.sea, predictor.hasFluid);
+    return new Column(floor, tile.surface(x, z, predictor.sea, predictor.hasFluid), wet,
         predictor.palette.get(tile.biome(x, z)));
   }
 
@@ -163,5 +210,8 @@ public final class SeedTerrainService {
   }
 
   public record Column(int ground, int surface, boolean wet, Holder<Biome> biome) {}
+
+  /** 可用于区分裁剪、全高批量采样及生成器原生查询的快照。 */
+  public record SamplingDiagnostics(String path, String device, long skippedLayers) {}
 }
 
