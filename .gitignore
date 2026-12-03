@@ -95,3 +95,4 @@ AGENT.md
 /.gradle-temp
 CONTEXT.md
 /.zcode
+/benchmarks
