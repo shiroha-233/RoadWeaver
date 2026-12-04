@@ -93,6 +93,35 @@ class SeedGridProgramTest {
 
   @Test
   @EnabledIfEnvironmentVariable(named = "ROADWEAVER_SEED_OPENCL_TEST", matches = "true")
+  void unboundedDensityKeepsExactPartitionedCorners() {
+    var runtime = OpenCLRuntime.tryCreateAccurateGpu();
+    assertNotNull(runtime);
+    var state = state(42);
+    var density = DensityFunctions.add(density(), DensityFunctions.blendOffset());
+    var compiled = new DensityGraphCompiler(state).compileSeedGrid(density, true);
+    assertTrue(compiled.partitioned());
+    assertTrue(Float.isNaN(compiled.negativeTolerance()));
+    var grid = new DensityVolume(5, 6, 7, -16, -12, -8, 4, 4, 4);
+    var reference = state.getSampler(density).bind(SamplerContext.builder().build());
+
+    try (var program = new OpenCLDensitySampler(compiled)) {
+      program.prepareGrid(runtime);
+      float[] corners = program.sampleGrid(runtime, grid);
+      int index = 0;
+      for (int y = 0; y < grid.sizeY(); y++) {
+        for (int z = 0; z < grid.sizeZ(); z++) {
+          for (int x = 0; x < grid.sizeX(); x++) {
+            float expected = reference.sampleValue(grid.blockX(x), grid.blockY(y), grid.blockZ(z));
+            assertEquals(Float.floatToRawIntBits(expected),
+                Float.floatToRawIntBits(corners[index++]));
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  @EnabledIfEnvironmentVariable(named = "ROADWEAVER_SEED_OPENCL_TEST", matches = "true")
   void rejectedCachedProgramWaitsForPreparation() throws IOException {
     var runtime = OpenCLRuntime.tryCreateAccurateGpu();
     assertNotNull(runtime);

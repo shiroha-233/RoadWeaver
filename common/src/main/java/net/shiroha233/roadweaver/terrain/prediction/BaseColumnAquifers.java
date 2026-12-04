@@ -40,18 +40,19 @@ final class BaseColumnAquifers {
   private final SeedGridGpu gpu;
 
   BaseColumnAquifers(NoiseGeneratorSettings settings, RandomState state, boolean useGpu) {
-    this(settings, state, useGpu, BatchedSeedHeightSampler.fluidPicker(settings));
+    this(settings, state, useGpu, BatchedSeedHeightSampler.fluidPicker(settings),
+        BatchedSeedHeightSampler.LAVA_LEVEL);
   }
 
   BaseColumnAquifers(NoiseGeneratorSettings settings, RandomState state, boolean useGpu,
-      Aquifer.FluidPicker fluids) {
+      Aquifer.FluidPicker fluids, int lavaLevel) {
     config = settings.aquifers().orElse(null);
     this.fluids = fluids;
     defaultBlockWater = settings.defaultBlock().getFluidState().is(FluidTags.WATER);
     random = state.getOrCreateRandomFactory(Identifier.withDefaultNamespace("aquifer"));
     surface = config == null ? null : SeedSurfaceSampler.optimizeBranches(config.surfaceLevel());
     gpu = config != null && useGpu ? SeedGridGpu.open(state, config.surfaceLevel(), false) : null;
-    lavaCutoff = Math.min(BatchedSeedHeightSampler.LAVA_LEVEL, settings.seaLevel());
+    lavaCutoff = Math.min(lavaLevel, settings.seaLevel());
     globalSurface = settings.defaultFluid().isAir() ? lavaCutoff : settings.seaLevel();
   }
 

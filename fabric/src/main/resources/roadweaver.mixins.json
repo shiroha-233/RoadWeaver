@@ -10,6 +10,7 @@
     "atlas.ServerLevelUnloadMixin",
     "terrain.NoiseBasedAquiferMixin",
     "terrain.NoiseGeneratorFluidAccessorMixin",
+    "fabric.TectonicFluidPickerMixin",
     "fabric.MinecraftServerMixin",
     "fabric.TreeFeatureMixin",
     "fabric.HugeMushroomFeatureMixin",

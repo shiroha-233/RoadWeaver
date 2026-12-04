@@ -107,7 +107,7 @@ final class DensityGraphCompiler {
           int z = grid[2] + (i / stride) * grid[7];
           out[i] = %s(x, y, z, rwP, rwO);
         }
-        """.formatted(SEED_PARAMETERS, entry), Float.NaN);
+        """.formatted(SEED_PARAMETERS, entry), false, Float.NaN);
   }
 
   SeedGrid compileSeedFloors(DensityFunction root, DensityFunction density,
@@ -119,12 +119,19 @@ final class DensityGraphCompiler {
   private SeedGrid compilePartitioned(DensityFunction root, float maximum) {
     float magnitude = Math.max(Math.abs(root.range().min()), Math.abs(root.range().max()));
     float tolerance = maximum - 32 * Math.ulp(magnitude);
-    if (!Float.isFinite(tolerance)) {
-      throw new UnsupportedOperationException("Nonfinite seed corner range");
+    boolean prune = Float.isFinite(tolerance);
+    if (!prune) {
+      floorKernels = null;
     }
     partition = true;
     String detail = function(root);
-    String proof = densityBounds(root);
+    String args = "(x,y,z,rwP,rwO,values,col,stride,axes,g)";
+    String sample = "output[i] = " + detail + args + ";";
+    if (prune) {
+      String proof = densityBounds(root);
+      sample = "float upper = " + proof + args + ".y;\n  output[i] = upper < "
+          + f(tolerance) + " ? -INFINITY : " + detail + args + ";";
+    }
     partition = false;
     names.clear();
     var choices = new StringBuilder();
@@ -164,30 +171,26 @@ final class DensityGraphCompiler {
           int x = g[0] + (col %% g[3]) * g[5];
           int y = g[1] + (i / stride) * g[6];
           int z = g[2] + (col / g[3]) * g[7];
-          float upper = %s(x,y,z,rwP,rwO,values,col,stride,axes,g).y;
-          output[i] = upper < %s ? -INFINITY : %s(x,y,z,rwP,rwO,values,col,stride,axes,g);
+          %s
         }
-        """.formatted(SEED_PARAMETERS, choices, SEED_PARAMETERS, proof, f(tolerance), detail);
+        """.formatted(SEED_PARAMETERS, choices, SEED_PARAMETERS, sample);
     String floors = floorKernels == null ? "" : floorKernels.source(this::function,
         SEED_PARAMETERS, tolerance);
-    return seedSource(axisKernel + kernels + floors, tolerance);
+    return seedSource(axisKernel + kernels + floors, true, prune ? tolerance : Float.NaN);
   }
 
-  private SeedGrid seedSource(String kernels, float tolerance) {
+  private SeedGrid seedSource(String kernels, boolean partitioned, float tolerance) {
     int noises = noiseIndices.size();
-    return new SeedGrid(withKernels(kernels), columns.size(), axisLayers.size(), tolerance,
+    return new SeedGrid(withKernels(kernels), columns.size(), axisLayers.size(),
+        partitioned, tolerance,
         floorKernels != null, Map.copyOf(cpuColumns),
         Arrays.copyOf(permutations, noises * WORDS_PER_PERMUTATION),
         Arrays.copyOf(offsets, noises * OFFSETS_PER_NOISE));
   }
 
-  record SeedGrid(String source, int columns, int axisLayers, float negativeTolerance,
-      boolean hasFloors, Map<Integer, DensityFunction> cpuColumns,
-      int[] permutations, double[] offsets) {
-    boolean partitioned() {
-      return Float.isFinite(negativeTolerance);
-    }
-  }
+  record SeedGrid(String source, int columns, int axisLayers, boolean partitioned,
+      float negativeTolerance, boolean hasFloors, Map<Integer, DensityFunction> cpuColumns,
+      int[] permutations, double[] offsets) {}
 
   private String densityBounds(DensityFunction node) {
     String cached = bounds.get(node);

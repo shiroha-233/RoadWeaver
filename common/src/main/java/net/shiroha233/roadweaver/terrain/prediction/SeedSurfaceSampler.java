@@ -311,7 +311,7 @@ final class SeedSurfaceSampler implements AutoCloseable {
     float constant = unblendedConstant(function);
     var range = function.range();
     float upper = Float.isFinite(constant) ? constant : range.max();
-    if (!Float.isFinite(upper) || !Float.isFinite(range.min()) && !Float.isFinite(constant)) {
+    if (!Float.isFinite(upper)) {
       return Float.NaN;
     }
     return upper <= 0 ? maximum : Math.nextDown(maximum - upper);

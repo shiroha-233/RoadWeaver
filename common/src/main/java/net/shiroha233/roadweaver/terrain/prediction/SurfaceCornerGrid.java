@@ -48,7 +48,7 @@ final class SurfaceCornerGrid implements DensitySampler {
     this.maximum = maximum;
     int corners = (levels.length - firstUpper) * width * depth;
     floorsOffset = upper != null && upper.length > corners ? corners : -1;
-    if (upper != null) {
+    if (upper != null && Float.isFinite(negativeTolerance)) {
       ceiling = null;
       ceilings = prefill();
       return;
@@ -163,7 +163,7 @@ final class SurfaceCornerGrid implements DensitySampler {
     int toX = Math.floorDiv(chunk.maxBlockX(), cellWidth) - firstX + 1;
     int toZ = Math.floorDiv(chunk.maxBlockZ(), cellWidth) - firstZ + 1;
     int fromY = Math.floorDiv(bandStart, cellHeight) - firstY;
-    if (upper != null && fromY >= firstUpper) {
+    if (ceilings != null && fromY >= firstUpper) {
       return gpuBandIsNegative(fromX, toX, fromZ, toZ, fromY);
     }
     if (ceiling != null && ceiling.nonPositiveBand(fromY)) {
@@ -177,7 +177,7 @@ final class SurfaceCornerGrid implements DensitySampler {
       for (int z = fromZ; z <= toZ; z++) {
         for (int x = fromX; x <= toX; x++) {
           float value = plane[base + z * width + x];
-        if (!Float.isFinite(value) || value >= maximum) {
+          if (!Float.isFinite(value) || value >= maximum) {
             return false;
           }
           lowest = Math.min(lowest, value);

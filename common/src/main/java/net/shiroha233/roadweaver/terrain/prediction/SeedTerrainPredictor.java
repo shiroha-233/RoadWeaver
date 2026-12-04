@@ -4,6 +4,7 @@ import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.OptionalInt;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
@@ -69,7 +70,8 @@ final class SeedTerrainPredictor implements AutoCloseable {
     var noise = provider == null && generator instanceof NoiseBasedChunkGenerator candidate
         ? candidate : null;
     var picker = noise == null ? null : fluidPicker(noise);
-    if (noise != null && isVanillaPicker(noise, picker)) {
+    var lavaLevel = noise == null ? OptionalInt.empty() : lavaLevel(noise, picker);
+    if (lavaLevel.isPresent()) {
       var settings = noise.generatorSettings().value();
       var bounds = settings.noiseSettings().clampToHeightAccessor(worldHeight);
       int bottom = worldHeight.getMinY();
@@ -78,7 +80,7 @@ final class SeedTerrainPredictor implements AutoCloseable {
       hasFluid = !settings.defaultFluid().getFluidState().isEmpty();
       var graph = SeedDensitySupport.normalize(settings.noiseRouter().finalDensity(), random);
       boolean compactFluid = settings.aquifers().isEmpty()
-          && sea > Math.max(minY, BatchedSeedHeightSampler.LAVA_LEVEL) && sea <= maxY
+          && sea > Math.max(minY, lavaLevel.getAsInt()) && sea <= maxY
           && settings.defaultFluid().getFluidState().is(FluidTags.WATER)
           && settings.defaultBlock().getFluidState().isEmpty()
           && BatchedSeedHeightSampler.OCEAN_FLOOR.test(settings.defaultBlock())
@@ -87,10 +89,10 @@ final class SeedTerrainPredictor implements AutoCloseable {
       density = compactFluid ? SurfaceDensity.compileExact(graph, random) : null;
       cpuHeights = density == null
           ? BoundedSeedHeightSampler.create(random, settings, bounds, bottom, false,
-              graph, picker) : null;
+              graph, picker, lavaLevel.getAsInt()) : null;
       createGpuHeights = cpuHeights == null ? null
           : () -> BoundedSeedHeightSampler.create(random, settings, bounds, bottom, true,
-              graph, picker);
+              graph, picker, lavaLevel.getAsInt());
       createGpuDensity = density == null ? null : () -> density.openGpu(random);
       batchedHeights = density == null && cpuHeights == null
           ? new BatchedSeedHeightSampler(random, settings, bounds, bottom, picker) : null;
@@ -129,6 +131,14 @@ final class SeedTerrainPredictor implements AutoCloseable {
     return type.getNestHost() == NoiseBasedChunkGenerator.class
         && type == NoiseGeneratorFluidAccessorMixin
             .roadweaver$vanillaPicker(noise.generatorSettings().value()).getClass();
+  }
+
+  static OptionalInt lavaLevel(NoiseBasedChunkGenerator noise, Aquifer.FluidPicker picker) {
+    if (isVanillaPicker(noise, picker)) {
+      return OptionalInt.of(BatchedSeedHeightSampler.LAVA_LEVEL);
+    }
+    return (Object) noise instanceof SeedFluidPickerAccess access
+        ? access.roadweaver$lavaLevel(picker) : OptionalInt.empty();
   }
 
   PredictedTile predict(int tileX, int tileZ) {

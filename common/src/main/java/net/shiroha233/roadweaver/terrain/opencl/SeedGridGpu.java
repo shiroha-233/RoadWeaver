@@ -23,6 +23,7 @@ public final class SeedGridGpu implements AutoCloseable {
   private final DensitySampler cpu;
   private final Map<Integer, DensitySampler> cpuColumns;
   private final int columns;
+  private final boolean partitioned;
   private final float negativeTolerance;
   private final boolean hasFloors;
   private boolean compilationStarted;
@@ -34,6 +35,7 @@ public final class SeedGridGpu implements AutoCloseable {
       RandomState state, DensityFunction density) {
     this.runtime = runtime;
     program = new OpenCLDensitySampler(grid);
+    partitioned = grid.partitioned();
     negativeTolerance = grid.negativeTolerance();
     hasFloors = grid.hasFloors();
     cpu = state.getSampler(density);
@@ -219,7 +221,6 @@ public final class SeedGridGpu implements AutoCloseable {
 
   private boolean matchesCpu(DensityVolume grid, float[] values) {
     var context = SamplerContext.builder().enableCaches().build();
-    boolean partitioned = Float.isFinite(negativeTolerance);
     int plane = grid.sizeX() * grid.sizeZ();
     int checks = Math.min(grid.size(), CHECK_COUNT);
     for (int i = 0; i < checks; i++) {
@@ -229,7 +230,8 @@ public final class SeedGridGpu implements AutoCloseable {
       float expected = cpu.sampleValue(context, grid.blockX(column % grid.sizeX()),
           grid.blockY(layer), grid.blockZ(column / grid.sizeX()));
       float actual = values[position];
-      if (!Float.isFinite(expected) || (actual == Float.NEGATIVE_INFINITY && partitioned
+      if (!Float.isFinite(expected) || (actual == Float.NEGATIVE_INFINITY
+          && Float.isFinite(negativeTolerance)
           ? expected >= negativeTolerance
           : Float.floatToRawIntBits(expected) != Float.floatToRawIntBits(actual))) {
         return false;

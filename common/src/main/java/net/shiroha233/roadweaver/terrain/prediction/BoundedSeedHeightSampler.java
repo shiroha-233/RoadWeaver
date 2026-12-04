@@ -27,18 +27,19 @@ final class BoundedSeedHeightSampler implements AutoCloseable {
   private final LongAdder skippedLayers = new LongAdder();
 
   private BoundedSeedHeightSampler(RandomState random, NoiseGeneratorSettings settings,
-      NoiseSettings bounds, int bottom, SeedSurfaceSampler sampler, Aquifer.FluidPicker picker) {
+      NoiseSettings bounds, int bottom, SeedSurfaceSampler sampler, Aquifer.FluidPicker picker,
+      int lavaLevel) {
     this.random = random;
     this.bounds = bounds;
     this.bottom = bottom;
     this.sampler = sampler;
-    aquifers = new BaseColumnAquifers(settings, random, sampler.isAccelerated(), picker);
+    aquifers = new BaseColumnAquifers(settings, random, sampler.isAccelerated(), picker, lavaLevel);
     gridOffset = settings.aquifers().isPresent() ? BatchedSeedHeightSampler.AQUIFER_GRID_OFFSET : 0;
   }
 
   static BoundedSeedHeightSampler create(RandomState random, NoiseGeneratorSettings settings,
       NoiseSettings bounds, int bottom, boolean useGpu, DensityFunction density,
-      Aquifer.FluidPicker picker) {
+      Aquifer.FluidPicker picker, int lavaLevel) {
     var opaque = BatchedSeedHeightSampler.OCEAN_FLOOR;
     if (bounds.height() <= 0 || !opaque.test(settings.defaultBlock())
         || opaque.test(settings.defaultFluid()) || SharedConstants.DEBUG_DISABLE_AQUIFERS
@@ -48,7 +49,7 @@ final class BoundedSeedHeightSampler implements AutoCloseable {
     var sampler = SeedSurfaceSampler.create(random, density,
         settings.aquifers().orElse(null), useGpu, settings.seaLevel());
     return sampler == null ? null : new BoundedSeedHeightSampler(
-        random, settings, bounds, bottom, sampler, picker);
+        random, settings, bounds, bottom, sampler, picker, lavaLevel);
   }
 
   void fill(int originX, int originZ, int[] heights, int[] surfaces, boolean[] water,

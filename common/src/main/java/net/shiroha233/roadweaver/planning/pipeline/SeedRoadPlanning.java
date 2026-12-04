@@ -7,6 +7,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import net.minecraft.server.level.ServerLevel;
 import net.shiroha233.roadweaver.config.sub.TerrainSamplingMode;
 import net.shiroha233.roadweaver.core.model.ConnectionStatus;
@@ -17,10 +18,15 @@ import net.shiroha233.roadweaver.progress.InitialGenerationProgressTracker;
 import net.shiroha233.roadweaver.progress.InitialGenerationStage;
 import net.shiroha233.roadweaver.terrain.TerrainSamplingCache;
 import net.shiroha233.roadweaver.terrain.prediction.SeedTerrainService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** 实验性区域规划，整区数据和派生地图可独立于连接复用。 */
 public final class SeedRoadPlanning {
+  private static final Logger LOGGER = LoggerFactory.getLogger("roadweaver");
+
   public static void prepare(ServerLevel level, RegionPlan plan, boolean initial) {
+    long started = System.nanoTime();
     long columns = ((long) plan.maxX() - plan.minX() + 1) * ((long) plan.maxZ() - plan.minZ() + 1);
     if (initial) {
       InitialGenerationProgressTracker.enterStage(InitialGenerationStage.SEED_SAMPLING,
@@ -45,6 +51,13 @@ public final class SeedRoadPlanning {
     });
     awaitTerrain(prepared);
     recordBackend(level, service);
+    if (initial) {
+      var diagnostics = service.diagnostics();
+      long elapsed = System.nanoTime() - started;
+      LOGGER.info("种子地形采样完成 columns={} timeMs={} path={} device={}", columns,
+          TimeUnit.NANOSECONDS.toMillis(elapsed), diagnostics.path(),
+          diagnostics.device().isEmpty() ? "CPU" : diagnostics.device());
+    }
   }
 
   /** 进入世界后的规划只采样本次需要且尚未缓存的瓦片。 */

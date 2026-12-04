@@ -40,8 +40,11 @@ final class PredictionFingerprint {
     var provider = SeedTerrainExtensions.generator(level).orElse(null);
     var adapters = new LinkedHashSet<DensityAdapter>();
     boolean opaque = false;
+    boolean vanillaPicker = true;
     if (generator instanceof NoiseBasedChunkGenerator noise && provider == null) {
-      if (!SeedTerrainPredictor.isVanillaPicker(noise, SeedTerrainPredictor.fluidPicker(noise))) {
+      var picker = SeedTerrainPredictor.fluidPicker(noise);
+      vanillaPicker = SeedTerrainPredictor.isVanillaPicker(noise, picker);
+      if (!vanillaPicker && SeedTerrainPredictor.lavaLevel(noise, picker).isEmpty()) {
         return sessionOnly(false);
       }
       class VisitDensity implements DfRewriteRule {
@@ -76,7 +79,7 @@ final class PredictionFingerprint {
     }
     boolean parallel = (provider == null || provider.supportsParallelQueries())
         && adapters.stream().allMatch(DensityAdapter::supportsParallelQueries);
-    if (opaque) {
+    if (opaque || !vanillaPicker) {
       return sessionOnly(parallel);
     }
     var fingerprint = create(level);
@@ -149,3 +152,4 @@ final class PredictionFingerprint {
 
   private PredictionFingerprint() {}
 }
+

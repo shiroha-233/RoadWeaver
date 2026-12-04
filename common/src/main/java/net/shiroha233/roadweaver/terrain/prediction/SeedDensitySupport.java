@@ -6,7 +6,9 @@ import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunctions;
 import net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule;
 import net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction;
+import net.minecraft.world.level.levelgen.densityfunction.op.BlendDensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.ClampFunction;
+import net.minecraft.world.level.levelgen.densityfunction.op.LerpFunction;
 import net.minecraft.world.level.levelgen.synth.BlendedNoise;
 import net.shiroha233.roadweaver.api.SeedTerrainExtensions;
 import org.slf4j.LoggerFactory;
@@ -34,7 +36,17 @@ final class SeedDensitySupport {
           return result;
         }
         memo.put(node, node);
-        if (isNative(node)) {
+        if (node instanceof BlendDensityFunction blend) {
+          result = rewrite(blend.input());
+        } else if (node == DensityFunctions.blendAlpha()) {
+          result = DensityFunctions.constant(1);
+        } else if (node == DensityFunctions.blendOffset() || node == DensityFunctions.beardifier()) {
+          result = DensityFunctions.zero();
+        } else if (node instanceof LerpFunction lerp
+            && rewrite(lerp.alpha()) instanceof ConstantFunction alpha
+            && (alpha.value() == 0 || alpha.value() == 1)) {
+          result = rewrite(alpha.value() == 0 ? lerp.first() : lerp.second());
+        } else if (isNative(node)) {
           result = node.rewriteChildren(this);
         } else {
           result = normalizeOpaque(node, random, this);
