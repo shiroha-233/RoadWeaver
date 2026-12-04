@@ -28,7 +28,7 @@ allprojects {
 	apply plugin: 'architectury-plugin'
 
 	group = 'net.shiroha233.roadweaver'
-	version = '2.3.3-26.3'
+	version = '2.3.4-26.3'
 
 	configurations {
 		common {
