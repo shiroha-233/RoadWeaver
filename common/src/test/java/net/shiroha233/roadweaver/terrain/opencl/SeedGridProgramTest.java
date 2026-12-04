@@ -15,6 +15,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.Direction;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.Vec3i;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
@@ -28,9 +29,13 @@ import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunctions;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+import net.minecraft.world.level.levelgen.densityfunction.DistanceMetric;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.densityfunction.TilingMode;
+import net.minecraft.world.level.levelgen.densityfunction.generator.DistanceToPointFunction;
+import net.minecraft.world.level.levelgen.densityfunction.op.FindTopSurfaceFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.InterpolatedFunction;
+import net.minecraft.world.level.levelgen.densityfunction.op.SliceFunction;
 import net.minecraft.world.level.levelgen.synth.BlendedNoise;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -115,6 +120,32 @@ class SeedGridProgramTest {
             assertEquals(Float.floatToRawIntBits(expected),
                 Float.floatToRawIntBits(corners[index++]));
           }
+        }
+      }
+    }
+  }
+
+  @Test
+  @EnabledIfEnvironmentVariable(named = "ROADWEAVER_SEED_OPENCL_TEST", matches = "true")
+  void surfaceScanUsesAnExactCpuColumnForUnsupportedNoise() {
+    var state = state(42);
+    var distance = new DistanceToPointFunction(Vec3i.ZERO, DistanceMetric.MANHATTAN);
+    var column = new SliceFunction(Direction.Axis.Y, 0, distance);
+    var slope = DensityFunctions.yClampedGradient(-16, 16, 16, -16);
+    var surface = new FindTopSurfaceFunction(slope.add(column), DensityFunctions.constant(16),
+        -16, 1);
+    var grid = new DensityVolume(5, 1, 7, -2, 0, -3);
+    var reference = state.getSampler(surface).bind(SamplerContext.builder().build());
+
+    try (var gpu = SeedGridGpu.openSurfaceLevels(state, surface)) {
+      assertNotNull(gpu);
+      float[] results = gpu.sampleReady(grid);
+      assertNotNull(results);
+      assertFalse(gpu.deviceName().isEmpty());
+      for (int z = 0; z < grid.sizeZ(); z++) {
+        for (int x = 0; x < grid.sizeX(); x++) {
+          assertEquals(reference.sampleValue(grid.blockX(x), 0, grid.blockZ(z)),
+              results[z * grid.sizeX() + x]);
         }
       }
     }

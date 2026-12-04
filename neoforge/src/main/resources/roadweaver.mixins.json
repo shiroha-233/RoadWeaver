@@ -5,11 +5,12 @@
   "compatibilityLevel": "JAVA_25",
   "plugin": "net.shiroha233.roadweaver.mixin.MixinConfigPlugin",
   "mixins": [
-    "atlas.PlayerChunkSenderMixin",
-    "atlas.ServerChunkCacheMixin",
-    "atlas.ServerLevelUnloadMixin",
-    "terrain.NoiseBasedAquiferMixin",
-    "terrain.NoiseGeneratorFluidAccessorMixin",
+    "neoforge.atlas.PlayerChunkSenderMixin",
+    "neoforge.atlas.ServerChunkCacheMixin",
+    "neoforge.atlas.ServerLevelUnloadMixin",
+    "neoforge.terrain.NoiseBasedAquiferMixin",
+    "neoforge.terrain.NoiseGeneratorFluidAccessorMixin",
+    "neoforge.TectonicFluidPickerMixin",
     "neoforge.MinecraftServerMixin",
     "neoforge.TreeFeatureMixin",
     "neoforge.HugeMushroomFeatureMixin",
@@ -25,8 +26,8 @@
     "neoforge.rtf.RTFBushFeatureMixin"
   ],
   "client": [
-    "atlas.AtlasGameRendererMixin",
-    "atlas.AtlasPipelineMixin",
+    "neoforge.atlas.AtlasGameRendererMixin",
+    "neoforge.atlas.AtlasPipelineMixin",
     "neoforge.CreateWorldScreenMixin",
     "neoforge.CreateWorldScreenInitMixin",
     "neoforge.LevelLoadingScreenMixin",

@@ -21,6 +21,7 @@ public final class SeedGridGpu implements AutoCloseable {
   private final OpenCLRuntime runtime;
   private final OpenCLDensitySampler program;
   private final DensitySampler cpu;
+  private final String densityType;
   private final Map<Integer, DensitySampler> cpuColumns;
   private final int columns;
   private final boolean partitioned;
@@ -39,6 +40,7 @@ public final class SeedGridGpu implements AutoCloseable {
     negativeTolerance = grid.negativeTolerance();
     hasFloors = grid.hasFloors();
     cpu = state.getSampler(density);
+    densityType = density.getClass().getSimpleName();
     columns = grid.columns();
     var inputs = new HashMap<Integer, DensitySampler>();
     grid.cpuColumns().forEach((index, function) -> inputs.put(index, state.getSampler(function)));
@@ -47,22 +49,28 @@ public final class SeedGridGpu implements AutoCloseable {
 
   /** 为指定世界的密度图创建 OpenCL 采样器。 */
   public static SeedGridGpu open(RandomState state, DensityFunction noise, boolean partitioned) {
-    return open(state, noise, partitioned, null, null, 0);
+    return open(state, noise, partitioned, null, null, 0, false);
+  }
+
+  /** 用原版采样器提供 GPU 无法编译的水平噪声输入。 */
+  public static SeedGridGpu openSurfaceLevels(RandomState state, DensityFunction surface) {
+    return open(state, surface, false, null, null, 0, true);
   }
 
   /** 编译可包含原生 CPU 列输入的插值角点程序。 */
   public static SeedGridGpu openSeedCorners(
       RandomState state, DensityFunction noise, float maximum) {
-    return open(state, noise, true, null, null, maximum);
+    return open(state, noise, true, null, null, maximum, false);
   }
 
   public static SeedGridGpu open(RandomState state, DensityFunction noise,
       DensityFunction floorDensity, InterpolatedFunction shared) {
-    return open(state, noise, true, floorDensity, shared, 0);
+    return open(state, noise, true, floorDensity, shared, 0, false);
   }
 
   private static SeedGridGpu open(RandomState state, DensityFunction noise, boolean partitioned,
-      DensityFunction floorDensity, InterpolatedFunction shared, float maximum) {
+      DensityFunction floorDensity, InterpolatedFunction shared, float maximum,
+      boolean surfaceLevels) {
     if (SharedConstants.DEBUG_ENABLE_FARLANDS) {
       return null;
     }
@@ -71,7 +79,8 @@ public final class SeedGridGpu implements AutoCloseable {
       return null;
     }
     try {
-      var grid = compile(state, noise, partitioned, floorDensity, shared, maximum);
+      var grid = surfaceLevels ? compileSurfaceLevels(state, noise)
+          : compile(state, noise, partitioned, floorDensity, shared, maximum);
       var sampler = new SeedGridGpu(runtime, grid, state, noise);
       if (!runtime.hasCachedProgram(grid.source())) {
         sampler.startCompilation();
@@ -80,6 +89,15 @@ public final class SeedGridGpu implements AutoCloseable {
     } catch (RuntimeException | LinkageError failure) {
       LOGGER.info("种子密度使用 CPU：{}", failure.getMessage());
       return null;
+    }
+  }
+
+  private static DensityGraphCompiler.SeedGrid compileSurfaceLevels(
+      RandomState state, DensityFunction surface) {
+    try {
+      return new DensityGraphCompiler(state).compileSeedGrid(surface, false);
+    } catch (UnsupportedOperationException unsupported) {
+      return new DensityGraphCompiler(state).compileSeedSurface(surface);
     }
   }
 
@@ -110,11 +128,14 @@ public final class SeedGridGpu implements AutoCloseable {
         startCompilation();
         return null;
       }
-      if (!disabled && matchesCpu(grid, values)) {
-        sampled = true;
-        return values;
+      if (!disabled) {
+        var mismatch = validationFailure(grid, values);
+        if (mismatch == null) {
+          sampled = true;
+          return values;
+        }
+        disable(mismatch);
       }
-      disable("GPU 与原版密度的浮点结果不一致");
     } catch (CancellationException cancelled) {
       throw cancelled;
     } catch (RuntimeException | LinkageError failure) {
@@ -219,7 +240,7 @@ public final class SeedGridGpu implements AutoCloseable {
     }
   }
 
-  private boolean matchesCpu(DensityVolume grid, float[] values) {
+  private String validationFailure(DensityVolume grid, float[] values) {
     var context = SamplerContext.builder().enableCaches().build();
     int plane = grid.sizeX() * grid.sizeZ();
     int checks = Math.min(grid.size(), CHECK_COUNT);
@@ -227,17 +248,20 @@ public final class SeedGridGpu implements AutoCloseable {
       int position = (int) ((long) (grid.size() - 1) * i / Math.max(1, checks - 1));
       int column = partitioned ? position % plane : position / grid.sizeY();
       int layer = partitioned ? position / plane : position % grid.sizeY();
-      float expected = cpu.sampleValue(context, grid.blockX(column % grid.sizeX()),
-          grid.blockY(layer), grid.blockZ(column / grid.sizeX()));
+      int x = grid.blockX(column % grid.sizeX());
+      int y = grid.blockY(layer);
+      int z = grid.blockZ(column / grid.sizeX());
+      float expected = cpu.sampleValue(context, x, y, z);
       float actual = values[position];
       if (!Float.isFinite(expected) || (actual == Float.NEGATIVE_INFINITY
           && Float.isFinite(negativeTolerance)
           ? expected >= negativeTolerance
           : Float.floatToRawIntBits(expected) != Float.floatToRawIntBits(actual))) {
-        return false;
+        return "GPU 与原版密度的浮点结果不一致 %s (%d, %d, %d) CPU=%s GPU=%s"
+            .formatted(densityType, x, y, z, expected, actual);
       }
     }
-    return true;
+    return null;
   }
 
   private synchronized void disable(String reason) {

@@ -1,4 +1,4 @@
-package net.shiroha233.roadweaver.mixin.atlas;
+package net.shiroha233.roadweaver.mixin.neoforge.atlas;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerChunkCache;
@@ -21,3 +21,4 @@ abstract class ServerChunkCacheMixin {
     AtlasWorld.changed(level, pos);
   }
 }
+

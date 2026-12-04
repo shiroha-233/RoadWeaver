@@ -1,4 +1,4 @@
-package net.shiroha233.roadweaver.mixin.atlas;
+package net.shiroha233.roadweaver.mixin.neoforge.atlas;
 
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import net.minecraft.client.renderer.RenderPipelines;

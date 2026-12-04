@@ -1,4 +1,4 @@
-package net.shiroha233.roadweaver.mixin.atlas;
+package net.shiroha233.roadweaver.mixin.neoforge.atlas;
 
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.network.PlayerChunkSender;
@@ -19,3 +19,4 @@ abstract class PlayerChunkSenderMixin {
     AtlasWorld.sent(connection.player, level, chunk);
   }
 }
+

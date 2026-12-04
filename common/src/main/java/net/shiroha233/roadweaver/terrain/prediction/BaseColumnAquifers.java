@@ -51,7 +51,8 @@ final class BaseColumnAquifers {
     defaultBlockWater = settings.defaultBlock().getFluidState().is(FluidTags.WATER);
     random = state.getOrCreateRandomFactory(Identifier.withDefaultNamespace("aquifer"));
     surface = config == null ? null : SeedSurfaceSampler.optimizeBranches(config.surfaceLevel());
-    gpu = config != null && useGpu ? SeedGridGpu.open(state, config.surfaceLevel(), false) : null;
+    gpu = config != null && useGpu
+        ? SeedGridGpu.openSurfaceLevels(state, config.surfaceLevel()) : null;
     lavaCutoff = Math.min(lavaLevel, settings.seaLevel());
     globalSurface = settings.defaultFluid().isAir() ? lavaCutoff : settings.seaLevel();
   }

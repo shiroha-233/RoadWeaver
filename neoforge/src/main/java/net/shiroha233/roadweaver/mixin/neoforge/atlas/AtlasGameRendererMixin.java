@@ -1,4 +1,4 @@
-package net.shiroha233.roadweaver.mixin.atlas;
+package net.shiroha233.roadweaver.mixin.neoforge.atlas;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.GameRenderer;
@@ -23,3 +23,4 @@ abstract class AtlasGameRendererMixin {
         && minecraft.level.dimension() == Level.OVERWORLD);
   }
 }
+

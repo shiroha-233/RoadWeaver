@@ -1,4 +1,4 @@
-package net.shiroha233.roadweaver.mixin.atlas;
+package net.shiroha233.roadweaver.mixin.neoforge.atlas;
 
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -16,3 +16,4 @@ abstract class ServerLevelUnloadMixin {
     AtlasWorld.unload((ServerLevel) (Object) this, chunk);
   }
 }
+

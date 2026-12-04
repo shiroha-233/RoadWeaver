@@ -26,7 +26,6 @@ import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.DensityBufferPool;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.shiroha233.roadweaver.api.SeedTerrainExtensions.ColumnProvider;
-import net.shiroha233.roadweaver.mixin.terrain.NoiseGeneratorFluidAccessorMixin;
 
 /** 将世界自己的噪声和群系解析为道路与地图共享的逐柱地形。 */
 final class SeedTerrainPredictor implements AutoCloseable {
@@ -118,19 +117,18 @@ final class SeedTerrainPredictor implements AutoCloseable {
   }
 
   static Aquifer.FluidPicker fluidPicker(NoiseBasedChunkGenerator noise) {
-    return (Object) noise instanceof NoiseGeneratorFluidAccessorMixin access
-        ? access.roadweaver$fluidPicker().get()
+    return (Object) noise instanceof SeedFluidPickerAccess access
+        ? access.roadweaver$fluidPicker()
         : BatchedSeedHeightSampler.fluidPicker(noise.generatorSettings().value());
   }
 
   static boolean isVanillaPicker(NoiseBasedChunkGenerator noise, Aquifer.FluidPicker picker) {
-    if (!((Object) noise instanceof NoiseGeneratorFluidAccessorMixin)) {
+    if (!((Object) noise instanceof SeedFluidPickerAccess access)) {
       return true;
     }
     Class<?> type = picker.getClass();
     return type.getNestHost() == NoiseBasedChunkGenerator.class
-        && type == NoiseGeneratorFluidAccessorMixin
-            .roadweaver$vanillaPicker(noise.generatorSettings().value()).getClass();
+        && type == access.roadweaver$vanillaPicker(noise.generatorSettings().value()).getClass();
   }
 
   static OptionalInt lavaLevel(NoiseBasedChunkGenerator noise, Aquifer.FluidPicker picker) {

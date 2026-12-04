@@ -1,4 +1,4 @@
-package net.shiroha233.roadweaver.mixin.terrain;
+package net.shiroha233.roadweaver.mixin.fabric.terrain;
 
 import net.minecraft.world.level.levelgen.Aquifer;
 import net.shiroha233.roadweaver.terrain.prediction.SeedAquiferAccess;

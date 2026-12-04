@@ -63,6 +63,7 @@ final class DensityGraphCompiler {
   private int next;
   private boolean seedGrid;
   private boolean partition;
+  private DensityFunction surfaceScan;
   private SeedFloorKernels floorKernels;
 
   DensityGraphCompiler(RandomState state) {
@@ -114,6 +115,21 @@ final class DensityGraphCompiler {
       InterpolatedFunction shared) {
     floorKernels = new SeedFloorKernels(density, shared);
     return compileSeedGrid(root, true);
+  }
+
+  SeedGrid compileSeedSurface(DensityFunction root) {
+    if (root instanceof DensityFunctions.HolderHolder holder) {
+      return compileSeedSurface(holder.function().value());
+    }
+    if (root instanceof CacheFunction cache) {
+      return compileSeedSurface(cache.input());
+    }
+    if (!(root instanceof FindTopSurfaceFunction)) {
+      throw new UnsupportedOperationException("Seed surface does not scan vertical density");
+    }
+    seedGrid = true;
+    surfaceScan = root;
+    return compilePartitioned(root, Float.NaN);
   }
 
   private SeedGrid compilePartitioned(DensityFunction root, float maximum) {
@@ -320,7 +336,8 @@ final class DensityGraphCompiler {
     if (cached != null) {
       return cached;
     }
-    if (partition && node.domainAxes() != 0 && (node.domainAxes() & DensityFunction.AXIS_Y) == 0) {
+    if (partition && node != surfaceScan
+        && node.domainAxes() != 0 && (node.domainAxes() & DensityFunction.AXIS_Y) == 0) {
       int index = columns.size();
       columns.add(node);
       return define(node, "return rwCols[" + index + "*rwStride + rwColumn];");
@@ -456,10 +473,11 @@ final class DensityGraphCompiler {
       body = "return " + function(n.input()) + arguments(String.join(",", xyz)) + ";";
     } else if (node instanceof FindTopSurfaceFunction n) {
       String density = function(n.density()), upper = function(n.upperBound());
+      String bound = upper + arguments("x,y,z");
+      String cell = f(n.cellHeight());
       body =
           "int top=(int)floor("
-              + (seedGrid ? "(double)" : "") + upper + arguments("x,0,z") + "/"
-              + f(n.cellHeight())
+              + (seedGrid ? "rw_div(" + bound + "," + cell + ")" : bound + "/" + cell)
               + ")*"
               + n.cellHeight()
               + ";for(int yy=top;yy>="
@@ -630,6 +648,10 @@ final class DensityGraphCompiler {
               + ";return b==0.0f?a:"
               + op
               + "*b;";
+    } else if (seedGrid && node.domainAxes() == 0
+        && state.getSampler(node) instanceof ConstantFunction.Sampler constant
+        && Float.isFinite(constant.value())) {
+      body = "return " + f(constant.value()) + ";";
     } else {
       throw new UnsupportedOperationException(
           "Unsupported 26.3 density node: " + node.getClass().getName());
